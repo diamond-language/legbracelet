@@ -9,6 +9,7 @@ package) published to the [registry](https://cuts.rolld6.codes):
 | [terminal_paint](terminal_paint) | [Lip Gloss](https://github.com/charmbracelet/lipgloss) | Colors, borders, padding, layout, tables, lists and trees |
 | [terminal_widgets](terminal_widgets) | [Bubbles](https://github.com/charmbracelet/bubbles) | Text input and area, list, table, viewport, file picker, spinner, progress, timers |
 | [terminal_markdown](terminal_markdown) | [Glamour](https://github.com/charmbracelet/glamour) | Markdown drawn for the terminal, with highlighted code |
+| [terminal_program](terminal_program) | [Bubble Tea](https://github.com/charmbracelet/bubbletea) | Programs as a model, update and view: messages, commands, timers and a diffing renderer |
 
 They build on the [terminal](https://github.com/diamond-language/d6/tree/main/packages/terminal)
 cut from the d6 repository, which reads keys and the mouse and redraws the screen. Install

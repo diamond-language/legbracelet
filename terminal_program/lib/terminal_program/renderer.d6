@@ -1,0 +1,108 @@
+module TerminalProgram
+  ## Draws views to an output, rewriting only the lines that changed since the last draw.
+  ## Inline, the view sits where the cursor was and grows downward; on the alternate screen
+  ## it starts at the top left. Lines wider than the terminal are cut, and a view taller than
+  ## it keeps its last rows. The program makes one; use it alone to draw without the rest.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_program"
+  ##
+  ## out = TerminalProgram::Recorder.new()
+  ## renderer = TerminalProgram::Renderer.new(out)
+  ## renderer.draw("a\nb", 80, 24)
+  ## renderer.draw("a\nc", 80, 24)
+  ## out.text()   # => "\ra\x1b[K\r\nb\x1b[K\x1b[1A\r\r\nc\x1b[K"
+  ## ```
+  class Renderer
+    def initialize(output)
+      @output = output
+      @last = []
+      @rendered = 0
+      @alt = false
+      @saved = [[], 0]
+    end
+
+    ## How many lines the last draw left on screen.
+    def rendered() -> Int = @rendered
+
+    ## Draws `view` in `width` by `height` cells, after printing `above` (lines to print above
+    ## an inline view, which stay put).
+    def draw(view: String, width: Int, height: Int, above: Array = [])
+      lines = TerminalPaint.lines(view).map() do |line| TerminalPaint.truncate(line, width) end
+      lines = lines.drop(lines.length() - height) if lines.length() > height
+      out = StringBuilder.new()
+      if @alt
+        out.append("\e[H")
+      else
+        out.append("\e[#{@rendered - 1}A") if @rendered > 1
+        out.append("\r")
+        if !above.empty?()
+          out.append("\e[J")
+          above.each() do |text|
+            TerminalPaint.lines(text).each() do |line| out.append(line + "\r\n") end
+          end
+          @last = []
+          @rendered = 0
+        end
+      end
+      lines.each_with_index() do |line, index|
+        out.append("\r\n") if index > 0
+        next if index < @rendered && index < @last.length() && @last[index] == line
+        out.append(line + "\e[K")
+      end
+      if lines.length() < @rendered
+        # Erase the rows the last view had below this one, then step back up to the last line.
+        out.append("\r\n\e[J\e[1A")
+      end
+      @last = lines
+      @rendered = lines.length()
+      self.write(out.to_s())
+    end
+
+    ## Forgets what's on screen, so the next draw rewrites every line (after a resize, or
+    ## when something else drew over the view).
+    def repaint()
+      @last = []
+    end
+
+    ## Clears the screen; the next draw starts at the top.
+    def clear()
+      self.write("\e[2J\e[H")
+      @last = []
+      @rendered = 0
+    end
+
+    ## Switches to or from the alternate screen. The inline view is put back as it was when
+    ## the program returns from it.
+    def alt_screen(on: Bool)
+      return nil if on == @alt
+      if on
+        @saved = [@last, @rendered]
+        self.write("\e[?1049h\e[2J\e[H")
+        @last = []
+        @rendered = 0
+      else
+        self.write("\e[?1049l")
+        @last = @saved[0]
+        @rendered = @saved[1]
+      end
+      @alt = on
+    end
+
+    ## Whether the alternate screen is on.
+    def alt?() -> Bool = @alt
+
+    ## Leaves the cursor below an inline view, so what's written next starts on a fresh line.
+    def finish()
+      self.write("\r\n") if !@alt && @rendered > 0
+      @last = []
+      @rendered = 0
+    end
+
+    def write(text: String)
+      return nil if text == ""
+      @output.write(text)
+      @output.flush()
+    end
+  end
+end

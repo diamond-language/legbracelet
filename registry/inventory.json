@@ -21,6 +21,18 @@
       "version": "0.2.0"
     },
     {
+      "archive": "terminal_program.tar",
+      "code_sha256": "14044cfb70104c30d4ee8a445b0a995a54eb41336a3f7d13abf214d2babca427",
+      "dependencies": {
+        "terminal": "^0.3.0",
+        "terminal_paint": "^0.2.0"
+      },
+      "name": "terminal_program",
+      "sha256": "3ca20a7fe0dc2b9b4a2927ef26ae2019658fc30f0d6854885161606e9212abf7",
+      "size": 48128,
+      "version": "0.1.0"
+    },
+    {
       "archive": "terminal_widgets.tar",
       "code_sha256": "4b9d9806fb629c86e5716cc3a7b1b36c979c00a280e8f4abedb166b916bc5f7f",
       "dependencies": {

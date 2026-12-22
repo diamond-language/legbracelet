@@ -1,0 +1,461 @@
+# Runs a callable with its arguments on a worker thread (Thread.new takes no spread).
+def terminal_program_apply(callable, args: Array) = callable.call(*args)
+
+# Runs a program on its own thread, for Program#start.
+def terminal_program_run(program) = program.run()
+
+module TerminalProgram
+  ## Runs a model: reads the terminal, delivers messages to `update`, runs the commands it
+  ## returns and draws `view`. `options` is a Hash:
+  ##
+  ## - `"alt_screen"`: start on the alternate screen, the whole terminal (off: inline).
+  ## - `"mouse"`: `:cells` for clicks, the wheel and drags, `:all` for every move too.
+  ## - `"paste"`: bracketed paste, so a paste is one `PasteMsg` (on).
+  ## - `"focus"`: `FocusMsg` and `BlurMsg` when the terminal gains or loses focus (off).
+  ## - `"fps"`: the most draws a second (60, at most 120).
+  ## - `"filter"`: a Callable given the model and each message, returning the message to
+  ##   deliver or nil to drop it; it sees `QuitMsg` too, so it can keep a program open.
+  ## - `"renderer"`: `false` draws nothing, for programs that only print or run headless.
+  ## - `"signals"`: `false` leaves SIGINT, SIGTERM, SIGHUP and SIGWINCH alone.
+  ## - `"input"`: `:tty` (the default) reads the terminal in raw mode, nil reads nothing, and
+  ##   a String is read as if typed, then nothing more (for tests and demos).
+  ## - `"output"`: where to draw, any object with `write` and `flush` (STDOUT).
+  ## - `"size"`: `[width, height]` when the output isn't a terminal (`[80, 24]`).
+  class Program
+    def initialize(model, options: Hash = {})
+      @model = model
+      @options = options
+      @inbox = Channel.new(4096)
+      @thread = nil
+      @interrupted = false
+      @killed = false
+    end
+
+    ## The model, as the last update left it.
+    def model() = @model
+
+    ## Whether the program ended on SIGINT or `TerminalProgram.interrupt()`.
+    def interrupted?() -> Bool = @interrupted
+
+    ## Whether the program was ended with `kill`.
+    def killed?() -> Bool = @killed
+
+    ## Delivers `msg` to the running program, from this thread or any other: the program's
+    ## inbox is a Channel, so `send` works on a copy of the program too.
+    def send(msg)
+      @inbox.send(msg)
+      nil
+    end
+
+    ## Asks the program to quit, as `TerminalProgram.quit()` does.
+    def quit() = self.send(TerminalProgram::QuitMsg.new())
+
+    ## Ends the program at once, without a last draw.
+    def kill() = self.send(TerminalProgram::KillMsg.new())
+
+    ## Gives the terminal back to the shell: the program stops drawing and reading keys, puts
+    ## the terminal as it found it, and waits for `restore_terminal`, still collecting the
+    ## messages sent to it. From another thread, for a program `start`ed there; a model wants
+    ## `TerminalProgram.exec` instead.
+    def release_terminal() = self.send(TerminalProgram::ReleaseMsg.new())
+
+    ## Takes the terminal back after `release_terminal` and draws the view again.
+    def restore_terminal() = self.send(TerminalProgram::RestoreMsg.new())
+
+    ## Runs the program on its own thread and returns at once; `send`, `quit` and `kill`
+    ## reach it there, and `wait` returns its final model. The model and options are copied to
+    ## the thread, so they can't hold open files or capturing closures.
+    def start() -> TerminalProgram::Program
+      @thread = Thread.new(terminal_program_run, self)
+      self
+    end
+
+    ## Waits for a program `start`ed on its own thread and returns its final model; for a
+    ## program that ran with `run`, the model at once.
+    def wait()
+      return @model if @thread == nil
+      @model = @thread.join()
+      @model
+    end
+
+    ## Runs the program until it quits and returns the final model. The terminal is put back
+    ## as it was on the way out, whether the program quit, raised or got a signal.
+    def run()
+      self.prepare()
+      begin
+        loop do
+          if @tty
+            STDIN.raw() do self.session() end
+          else
+            self.session()
+          end
+          action = @release
+          break if action == nil
+          @release = nil
+          self.released(action)
+        end
+      ensure
+        SIGNALS["running"] = false
+      end
+      @model
+    end
+
+    def prepare()
+      input = @options.key?("input") ? @options["input"] : :tty
+      @output = @options["output"] || STDOUT
+      @tty = input == :tty && IO.tty?(:stdin)
+      @script = input.is_a?(String) ? input : nil
+      @fps = [[(@options["fps"] || 60).to_f(), 1.0].max(), 120.0].min()
+      @renderer = @options["renderer"] == false ? nil : TerminalProgram::Renderer.new(@output)
+      @keys = Terminal::Keys.new()
+      @queue = []
+      @timers = []
+      @workers = []
+      @printed = []
+      @release = nil
+      @done = false
+      @dirty = true
+      @last_frame = 0.0
+      @keys_since = nil
+      @alt = @options["alt_screen"] == true
+      @mouse = @options["mouse"]
+      @paste = @options["paste"] != false
+      @focus = @options["focus"] == true
+      @cursor = false
+      @started = false
+      if @options["signals"] != false
+        TerminalProgram.install_signals()
+        SIGNALS["running"] = true
+        SIGNALS["winch"] = false
+        SIGNALS["int"] = false
+        SIGNALS["term"] = false
+      end
+    end
+
+    # One stretch with the terminal: until the program ends or gives the terminal to a
+    # command or the shell.
+    def session()
+      self.enter()
+      if !@started
+        @started = true
+        @queue.push(self.size_message())
+        self.execute(@model.init(), nil)
+      end
+      begin
+        loop do
+          self.gather()
+          self.deliver()
+          break if @done || @release != nil
+          self.draw(false)
+          self.idle()
+        end
+      ensure
+        self.leave()
+      end
+    end
+
+    # Sets the terminal up as the options and commands left it.
+    def enter()
+      out = "\e[?25l"
+      out = out + Terminal::Screen.mouse_modes(@mouse).map() do |mode| "\e[?#{mode}h" end.join("")
+      out = out + "\e[?2004h" if @paste
+      out = out + "\e[?1004h" if @focus
+      self.write(out)
+      if @renderer != nil
+        @renderer.alt_screen(true) if @alt
+        @renderer.repaint()
+      end
+      @dirty = true
+    end
+
+    # Puts the terminal back: a last draw (unless killed), modes off, the cursor shown.
+    def leave()
+      if @renderer != nil
+        self.draw(true) if !@killed && @release == nil
+        @renderer.alt_screen(false)
+        @renderer.finish() if @release == nil || @release.kind() == :exec
+      end
+      out = Terminal::Screen.mouse_modes(@mouse).reverse().map() do |mode| "\e[?#{mode}l" end.join("")
+      out = out + "\e[?2004l" if @paste
+      out = out + "\e[?1004l" if @focus
+      self.write(out + "\e[?25h")
+    end
+
+    # Runs a command or suspends with the terminal released, then queues what follows.
+    def released(action: TerminalProgram::Cmd)
+      if action.kind() == :exec
+        argv = action.args()[0]
+        status = self.run_command(argv)
+        tag = action.args()[1]
+        @queue.push(tag.is_a?(Callable) ? tag.call(status) : TerminalProgram::ExecMsg.new(status, tag))
+        self.finished(action.args()[2])
+      elsif action.kind() == :release
+        # Wait for RestoreMsg, keeping what else arrives for after. It may be queued already.
+        restore = @queue.index() do |msg| msg.is_a?(TerminalProgram::RestoreMsg) end
+        if restore != nil
+          @queue.delete_at(restore)
+          @dirty = true
+          return nil
+        end
+        loop do
+          msg = @inbox.receive()
+          break if msg == nil || msg.is_a?(TerminalProgram::RestoreMsg)
+          @queue.push(msg)
+        end
+      else
+        self.write("\r\n") if @renderer == nil || !@renderer.alt?()
+        Process.run(["kill", "-TSTP", Process.pid().to_s()]) if @tty
+        @queue.push(TerminalProgram::ResumeMsg.new())
+      end
+      @renderer.clear() if @renderer != nil && @tty
+      @dirty = true
+    end
+
+    # Runs `argv` attached to the terminal and returns its exit status.
+    def run_command(argv: Array) -> Int
+      return Process.run(argv).exit_code() unless @tty
+      script = "exec \"$@\" </dev/tty >/dev/tty 2>/dev/tty"
+      Process.spawn(["sh", "-c", script, "sh"] + argv).wait()
+    end
+
+    def size() -> Array
+      if @output == STDOUT && IO.tty?(:stdout)
+        rows = STDOUT.winsize()
+        return [rows[1], rows[0]] if rows != nil
+      end
+      @options["size"] || [80, 24]
+    end
+
+    def size_message() -> TerminalProgram::WindowSizeMsg
+      width, height = self.size()
+      TerminalProgram::WindowSizeMsg.new(width, height)
+    end
+
+    # Collects what arrived: signals, sent messages, keys, finished timers and threads.
+    def gather()
+      if SIGNALS["winch"]
+        SIGNALS["winch"] = false
+        @queue.push(self.size_message())
+        @renderer.repaint() if @renderer != nil
+      end
+      if SIGNALS["int"]
+        SIGNALS["int"] = false
+        @queue.push(TerminalProgram::InterruptMsg.new())
+      end
+      if SIGNALS["term"]
+        SIGNALS["term"] = false
+        @queue.push(TerminalProgram::QuitMsg.new())
+      end
+      while @inbox.size() > 0
+        @queue.push(@inbox.try_receive())
+      end
+      if @script != nil
+        self.keys(@keys.feed(@script) + @keys.flush())
+        @script = nil
+      end
+      if @keys.pending?() && @keys_since != nil && Time.monotonic() - @keys_since > 0.05
+        self.keys(@keys.flush())
+      end
+      now = Time.monotonic()
+      due = @timers.select() do |timer| timer[0] <= now end
+      @timers = @timers.reject() do |timer| timer[0] <= now end
+      due.each() do |timer|
+        tag = timer[1].args()[1]
+        time = Time.now().to_f()
+        @queue.push(tag.is_a?(Callable) ? tag.call(time) : TerminalProgram::TickMsg.new(time, tag))
+        self.finished(timer[2])
+      end
+      finished = @workers.reject() do |worker| worker[0].alive?() end
+      @workers = @workers.select() do |worker| worker[0].alive?() end
+      finished.each() do |worker|
+        result = worker[0].join()
+        if result.is_a?(TerminalProgram::Cmd)
+          self.execute(result, worker[1])
+        elsif result != nil
+          @queue.push(result)
+        end
+        self.finished(worker[1])
+      end
+    end
+
+    def keys(names: Array)
+      names.each() do |name|
+        TerminalProgram.messages_for(name).each() do |msg| @queue.push(msg) end
+      end
+    end
+
+    # Delivers the queued messages in order; the program's own messages end it, suspend it
+    # or stop it.
+    def deliver()
+      until @queue.empty?() || @done || @release != nil
+        msg = @queue.shift()
+        filter = @options["filter"]
+        msg = filter.call(@model, msg) if filter != nil
+        next if msg == nil
+        if msg.is_a?(TerminalProgram::KillMsg)
+          @killed = true
+          @done = true
+        elsif msg.is_a?(TerminalProgram::QuitMsg)
+          @done = true
+        elsif msg.is_a?(TerminalProgram::InterruptMsg)
+          @interrupted = true
+          @done = true
+        elsif msg.is_a?(TerminalProgram::ReleaseMsg)
+          @release = TerminalProgram::Cmd.new(:release)
+        elsif msg.is_a?(TerminalProgram::RestoreMsg)
+          nil
+        elsif msg.is_a?(TerminalProgram::SuspendMsg)
+          @release = TerminalProgram::Cmd.new(:suspend)
+        else
+          self.update(msg)
+        end
+      end
+    end
+
+    def update(msg)
+      result = @model.update(msg)
+      cmd = result
+      if result.is_a?(Array)
+        @model = result[0]
+        cmd = result[1]
+      end
+      self.execute(cmd, nil) if cmd != nil
+      @dirty = true
+    end
+
+    ## Runs `cmd`. `waiter` is the sequence waiting on it, if any.
+    def execute(cmd, waiter)
+      return nil if cmd == nil
+      raise TypeError.new("update and init return a TerminalProgram::Cmd or nil, not #{cmd.class()}") unless cmd.is_a?(TerminalProgram::Cmd)
+      args = cmd.args()
+      case cmd.kind()
+      when :batch
+        args[0].each() do |each| self.execute(each, waiter) end
+      when :sequence
+        going = self.sequence(args[0], 0, waiter)
+        waiter.add() if going && waiter != nil
+      when :message
+        @queue.push(args[0])
+      when :tick
+        self.wait_on(waiter)
+        @timers.push([Time.monotonic() + args[0], cmd, waiter])
+      when :every
+        self.wait_on(waiter)
+        now = Time.now().to_f()
+        step = args[0]
+        target = ((now / step).floor() + 1) * step
+        @timers.push([Time.monotonic() + (target - now), cmd, waiter])
+      when :perform
+        self.wait_on(waiter)
+        @workers.push([Thread.new(terminal_program_apply, args[0], args[1]), waiter])
+      when :exec
+        self.wait_on(waiter)
+        @release = TerminalProgram::Cmd.new(:exec, [args[0], args[1], waiter])
+      when :window_size
+        @queue.push(self.size_message())
+      when :clear_screen
+        @renderer.clear() if @renderer != nil
+        @dirty = true
+      when :alt_screen
+        @alt = args[0]
+        @renderer.alt_screen(@alt) if @renderer != nil
+        @dirty = true
+      when :cursor
+        @cursor = args[0]
+        self.write(@cursor ? "\e[?25h" : "\e[?25l")
+      when :title
+        self.write("\e]2;#{args[0]}\a")
+      when :mouse
+        self.write(Terminal::Screen.mouse_modes(@mouse).reverse().map() do |mode| "\e[?#{mode}l" end.join(""))
+        @mouse = args[0] == false ? nil : args[0]
+        self.write(Terminal::Screen.mouse_modes(@mouse).map() do |mode| "\e[?#{mode}h" end.join(""))
+      when :mode
+        if args[0] == "paste"
+          @paste = args[1]
+          self.write(@paste ? "\e[?2004h" : "\e[?2004l")
+        else
+          @focus = args[1]
+          self.write(@focus ? "\e[?1004h" : "\e[?1004l")
+        end
+      when :println
+        if @renderer == nil
+          @output.write(args[0].gsub("\n", "\r\n") + "\r\n")
+          @output.flush()
+        elsif !@renderer.alt?()
+          @printed.push(args[0])
+        end
+      when :raw
+        self.write(args[0])
+      else
+        raise ArgumentError.new("unknown command: #{cmd.kind()}")
+      end
+    end
+
+    def wait_on(waiter)
+      waiter.add() if waiter != nil
+    end
+
+    # Runs `cmds` from `index` until one has to wait; true when the sequence is still going.
+    def sequence(cmds: Array, index: Int, parent) -> Bool
+      while index < cmds.length()
+        waiter = TerminalProgram::Waiter.new(cmds, index + 1, parent)
+        self.execute(cmds[index], waiter)
+        return true if waiter.count() > 0
+        index += 1
+      end
+      false
+    end
+
+    # One command a sequence waited on finished: when it was the last, the sequence goes on.
+    def finished(waiter)
+      return nil if waiter == nil
+      waiter.finish()
+      return nil if waiter.count() > 0
+      going = self.sequence(waiter.cmds(), waiter.resume(), waiter.parent())
+      self.finished(waiter.parent()) if !going
+    end
+
+    # Draws the view if it changed and a frame is due (or `now`).
+    def draw(now: Bool)
+      return nil if @renderer == nil || (!@dirty && @printed.empty?())
+      clock = Time.monotonic()
+      return nil if !now && clock - @last_frame < 1.0 / @fps
+      width, height = self.size()
+      @renderer.draw(@model.view(), width, height, @printed)
+      @printed = []
+      @dirty = false
+      @last_frame = clock
+    end
+
+    # Waits for input or the next thing due: a timer, a frame, a thread, a sent message.
+    def idle()
+      wait = 0.25
+      now = Time.monotonic()
+      @timers.each() do |timer| wait = [wait, timer[0] - now].min() end
+      wait = [wait, @last_frame + 1.0 / @fps - now].min() if @dirty || !@printed.empty?()
+      wait = [wait, 0.01].min() unless @workers.empty?()
+      wait = [wait, 0.05].min() if @keys.pending?()
+      wait = 0.0 unless @queue.empty?()
+      milliseconds = [(wait * 1000).ceil(), 0].max()
+      if @tty
+        ready = IO.poll([STDIN], [], milliseconds)["readable"][0]
+        return nil unless ready
+        bytes = STDIN.readpartial(256)
+        if bytes == nil
+          @queue.push(TerminalProgram::QuitMsg.new())
+          return nil
+        end
+        self.keys(@keys.feed(bytes))
+        @keys_since = Time.monotonic()
+      elsif milliseconds > 0 && @queue.empty?()
+        sleep(milliseconds / 1000.0)
+      end
+    end
+
+    def write(text: String)
+      return nil if text == "" || @renderer == nil && !@tty
+      @output.write(text)
+      @output.flush()
+    end
+  end
+end
