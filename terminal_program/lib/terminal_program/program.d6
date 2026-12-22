@@ -108,6 +108,8 @@ module TerminalProgram
       @fps = [[(@options["fps"] || 60).to_f(), 1.0].max(), 120.0].min()
       @renderer = @options["renderer"] == false ? nil : TerminalProgram::Renderer.new(@output)
       @keys = Terminal::Keys.new()
+      @replies = TerminalProgram::Replies.new()
+      @keyboard = TerminalProgram.keyboard_flags(@options["keyboard"])
       @queue = []
       @timers = []
       @workers = []
@@ -160,6 +162,7 @@ module TerminalProgram
       out = out + Terminal::Screen.mouse_modes(@mouse).map() do |mode| "\e[?#{mode}h" end.join("")
       out = out + "\e[?2004h" if @paste
       out = out + "\e[?1004h" if @focus
+      out = out + "\e[>#{@keyboard}u" if @keyboard > 0
       self.write(out)
       if @renderer != nil
         @renderer.alt_screen(true) if @alt
@@ -178,6 +181,7 @@ module TerminalProgram
       out = Terminal::Screen.mouse_modes(@mouse).reverse().map() do |mode| "\e[?#{mode}l" end.join("")
       out = out + "\e[?2004l" if @paste
       out = out + "\e[?1004l" if @focus
+      out = out + "\e[<u" if @keyboard > 0
       self.write(out + "\e[?25h")
     end
 
@@ -250,8 +254,12 @@ module TerminalProgram
         @queue.push(@inbox.try_receive())
       end
       if @script != nil
-        self.keys(@keys.feed(@script) + @keys.flush())
+        self.input(@script)
+        self.keys(@keys.flush())
         @script = nil
+      end
+      if @replies.pending?() && Time.monotonic() - @replies.since() > 0.1
+        @replies.flush().each() do |text| self.keys(@keys.feed(text)) end
       end
       if @keys.pending?() && @keys_since != nil && Time.monotonic() - @keys_since > 0.05
         self.keys(@keys.flush())
@@ -275,6 +283,17 @@ module TerminalProgram
           @queue.push(result)
         end
         self.finished(worker[1])
+      end
+    end
+
+    # Bytes from the terminal: answers become messages, the rest goes to the key decoder.
+    def input(bytes: String)
+      @replies.feed(bytes).each() do |item|
+        if item.is_a?(String)
+          self.keys(@keys.feed(item))
+        else
+          @queue.push(item)
+        end
       end
     end
 
@@ -384,6 +403,13 @@ module TerminalProgram
         elsif !@renderer.alt?()
           @printed.push(args[0])
         end
+      when :position
+        @replies.expect_position()
+        self.write("\e[6n")
+      when :keyboard
+        self.write("\e[<u") if @keyboard > 0
+        @keyboard = args[0]
+        self.write("\e[>#{@keyboard}u") if @keyboard > 0
       when :raw
         self.write(args[0])
       else
@@ -421,7 +447,13 @@ module TerminalProgram
       clock = Time.monotonic()
       return nil if !now && clock - @last_frame < 1.0 / @fps
       width, height = self.size()
-      @renderer.draw(@model.view(), width, height, @printed)
+      view = @model.view()
+      cursor = nil
+      if view.is_a?(TerminalProgram::View)
+        cursor = view.cursor()
+        view = view.text()
+      end
+      @renderer.draw(view, width, height, @printed, cursor)
       @printed = []
       @dirty = false
       @last_frame = clock
@@ -434,7 +466,7 @@ module TerminalProgram
       @timers.each() do |timer| wait = [wait, timer[0] - now].min() end
       wait = [wait, @last_frame + 1.0 / @fps - now].min() if @dirty || !@printed.empty?()
       wait = [wait, 0.01].min() unless @workers.empty?()
-      wait = [wait, 0.05].min() if @keys.pending?()
+      wait = [wait, 0.05].min() if @keys.pending?() || @replies.pending?()
       wait = 0.0 unless @queue.empty?()
       milliseconds = [(wait * 1000).ceil(), 0].max()
       if @tty
@@ -445,7 +477,7 @@ module TerminalProgram
           @queue.push(TerminalProgram::QuitMsg.new())
           return nil
         end
-        self.keys(@keys.feed(bytes))
+        self.input(bytes)
         @keys_since = Time.monotonic()
       elsif milliseconds > 0 && @queue.empty?()
         sleep(milliseconds / 1000.0)

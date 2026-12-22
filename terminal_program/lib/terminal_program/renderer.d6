@@ -1,4 +1,49 @@
 module TerminalProgram
+  ## Where to show the cursor in a view, and how: column `x` and row `y` from the view's top
+  ## left, `shape` `:block`, `:underline` or `:bar`, `blink`, and `color` (`"#rrggbb"`, or
+  ## nil for the terminal's own). A text field puts it at the caret.
+  class Cursor
+    attr x: Int
+    attr y: Int
+    attr shape: Symbol
+    attr blink: Bool
+    attr color
+
+    def initialize(x: Int, y: Int, shape: Symbol = :block, blink: Bool = true, color = nil)
+      raise ArgumentError.new("shape is :block, :underline or :bar") unless [:block, :underline, :bar].include?(shape)
+      @x = x
+      @y = y
+      @shape = shape
+      @blink = blink
+      @color = color
+    end
+
+    ## The DECSCUSR sequence for the shape and blinking.
+    def style() -> String
+      base = {:block => 1, :underline => 3, :bar => 5}[@shape]
+      "\e[#{@blink ? base : base + 1} q"
+    end
+  end
+
+  ## A view with a cursor: return one from `view()` instead of a String to show the cursor
+  ## at a place in it. With a plain String the cursor stays hidden.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_program"
+  ##
+  ## view = TerminalProgram::View.new("Name: ada", TerminalProgram::Cursor.new(9, 0, :bar))
+  ## view.cursor().style()   # => "\x1b[5 q"
+  ## ```
+  class View
+    attr text: String
+    attr cursor
+
+    def initialize(text: String, cursor = nil)
+      @text = text
+      @cursor = cursor
+    end
+  end
+
   ## Draws views to an output, rewriting only the lines that changed since the last draw.
   ## Inline, the view sits where the cursor was and grows downward; on the alternate screen
   ## it starts at the top left. Lines wider than the terminal are cut, and a view taller than
@@ -19,22 +64,30 @@ module TerminalProgram
       @last = []
       @rendered = 0
       @alt = false
-      @saved = [[], 0]
+      @saved = [[], 0, nil]
+      # The view row the cursor was left on, when a Cursor put it somewhere other than the
+      # last line.
+      @cursor_row = nil
+      @cursor_shown = false
+      @cursor_style = nil
+      @cursor_color = nil
     end
 
     ## How many lines the last draw left on screen.
     def rendered() -> Int = @rendered
 
     ## Draws `view` in `width` by `height` cells, after printing `above` (lines to print above
-    ## an inline view, which stay put).
-    def draw(view: String, width: Int, height: Int, above: Array = [])
+    ## an inline view, which stay put), with the cursor shown where `cursor` (a
+    ## `TerminalProgram::Cursor`) says, or hidden.
+    def draw(view: String, width: Int, height: Int, above: Array = [], cursor = nil)
       lines = TerminalPaint.lines(view).map() do |line| TerminalPaint.truncate(line, width) end
       lines = lines.drop(lines.length() - height) if lines.length() > height
       out = StringBuilder.new()
       if @alt
         out.append("\e[H")
       else
-        out.append("\e[#{@rendered - 1}A") if @rendered > 1
+        up = @cursor_row == nil ? @rendered - 1 : @cursor_row
+        out.append("\e[#{up}A") if up > 0
         out.append("\r")
         if !above.empty?()
           out.append("\e[J")
@@ -56,7 +109,37 @@ module TerminalProgram
       end
       @last = lines
       @rendered = lines.length()
+      @cursor_row = nil
+      self.place_cursor(out, cursor, width)
       self.write(out.to_s())
+    end
+
+    def place_cursor(out: StringBuilder, cursor, width: Int)
+      if cursor == nil
+        out.append("\e[?25l") if @cursor_shown
+        @cursor_shown = false
+        return nil
+      end
+      row = [[cursor.y(), 0].max(), @rendered - 1].min()
+      column = [[cursor.x(), 0].max(), width - 1].min()
+      if @alt
+        out.append("\e[#{row + 1};#{column + 1}H")
+      else
+        up = @rendered - 1 - row
+        out.append("\e[#{up}A") if up > 0
+        out.append("\r")
+        out.append("\e[#{column}C") if column > 0
+        @cursor_row = row
+      end
+      style = cursor.style()
+      out.append(style) if style != @cursor_style
+      @cursor_style = style
+      if cursor.color() != @cursor_color
+        out.append(cursor.color() == nil ? "\e]112\a" : "\e]12;#{cursor.color()}\a")
+        @cursor_color = cursor.color()
+      end
+      out.append("\e[?25h") unless @cursor_shown
+      @cursor_shown = true
     end
 
     ## Forgets what's on screen, so the next draw rewrites every line (after a resize, or
@@ -70,6 +153,7 @@ module TerminalProgram
       self.write("\e[2J\e[H")
       @last = []
       @rendered = 0
+      @cursor_row = nil
     end
 
     ## Switches to or from the alternate screen. The inline view is put back as it was when
@@ -77,14 +161,16 @@ module TerminalProgram
     def alt_screen(on: Bool)
       return nil if on == @alt
       if on
-        @saved = [@last, @rendered]
+        @saved = [@last, @rendered, @cursor_row]
         self.write("\e[?1049h\e[2J\e[H")
         @last = []
         @rendered = 0
+        @cursor_row = nil
       else
         self.write("\e[?1049l")
         @last = @saved[0]
         @rendered = @saved[1]
+        @cursor_row = @saved[2]
       end
       @alt = on
     end
@@ -92,11 +178,24 @@ module TerminalProgram
     ## Whether the alternate screen is on.
     def alt?() -> Bool = @alt
 
-    ## Leaves the cursor below an inline view, so what's written next starts on a fresh line.
+    ## Leaves the cursor below an inline view, so what's written next starts on a fresh line,
+    ## and puts back the cursor's shape and color.
     def finish()
-      self.write("\r\n") if !@alt && @rendered > 0
+      out = ""
+      if !@alt && @rendered > 0
+        down = @cursor_row == nil ? 0 : @rendered - 1 - @cursor_row
+        out = out + "\e[#{down}B" if down > 0
+        out = out + "\r\n"
+      end
+      out = out + "\e[0 q" if @cursor_style != nil
+      out = out + "\e]112\a" if @cursor_color != nil
+      self.write(out)
       @last = []
       @rendered = 0
+      @cursor_row = nil
+      @cursor_style = nil
+      @cursor_color = nil
+      @cursor_shown = false
     end
 
     def write(text: String)

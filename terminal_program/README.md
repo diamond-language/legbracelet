@@ -69,7 +69,7 @@ The widgets in terminal_widgets fit inside one: call their `update(key)` with
 
 | Message | When | Reader methods |
 |---|---|---|
-| `KeyMsg` | A key press, named as `Terminal::Keys` names it: `"a"`, `"enter"`, `"ctrl-c"`, `"alt-b"`, `"shift-up"` | `key` |
+| `KeyMsg` | A key press, named as `Terminal::Keys` names it: `"a"`, `"enter"`, `"ctrl-c"`, `"alt-b"`, `"shift-up"` (Bubble Tea 2 calls it `KeyPressMsg`) | `key`, `base`, `modifiers`, `ctrl?`, `alt?`, `shift?`, `super?` |
 | `MouseMsg` | A click, release, drag, move or wheel turn (with the `"mouse"` option) | `button`, `action`, `x`, `y`, `shift`, `alt`, `ctrl`, `wheel?` |
 | `WindowSizeMsg` | At the start, after each resize, and for `window_size()` | `width`, `height` |
 | `PasteMsg` | A paste, between `PasteStartMsg` and `PasteEndMsg` | `text` |
@@ -77,6 +77,13 @@ The widgets in terminal_widgets fit inside one: call their `update(key)` with
 | `TickMsg` | A `tick` or `every` timer went off | `time` (epoch seconds), `tag` |
 | `ExecMsg` | A command from `exec` exited | `status`, `tag` |
 | `ResumeMsg` | The program came back after `suspend` | |
+| `KeyReleaseMsg` | A key released (Kitty keyboard protocol, with `keyboard(:releases)`) | `key`, and the same helpers as `KeyMsg` |
+| `BackgroundColorMsg`, `ForegroundColorMsg`, `CursorColorMsg` | Answers to `request_background_color()` and the others | `color` (`"#rrggbb"`), `dark?` (background and foreground) |
+| `CursorPositionMsg` | The answer to `request_cursor_position()` | `x`, `y` (from 0) |
+| `TerminalVersionMsg` | The answer to `request_terminal_version()` | `name`, such as `"tmux 3.5"` |
+| `DeviceAttributesMsg` | The answer to `request_device_attributes()` | `attributes`, `sixel?` |
+| `KeyboardEnhancementsMsg` | The answer to `request_keyboard_enhancements()` | `flags`, `disambiguated?`, `releases?` |
+| `ClipboardMsg` | The answer to `read_clipboard()` | `text`, `selection` (`"c"` or `"p"`) |
 
 `QuitMsg`, `InterruptMsg` and `SuspendMsg` go to the program, not to `update`, but the
 `"filter"` option sees them first. Anything else is delivered as it is: the result of
@@ -135,6 +142,45 @@ clock = TerminalProgram::Program.new(Clock.new(), {"input": nil, "output": Termi
 clock.ticks()   # => 3
 ```
 
+## Asking the terminal
+
+These commands ask the terminal something, and its answer arrives as a message (see the
+table above). A terminal that doesn't support a question doesn't answer, so don't wait on
+one.
+
+- `request_background_color()`, `request_foreground_color()` and `request_cursor_color()`:
+  OSC 11, 10 and 12. `BackgroundColorMsg#dark?` picks a light or dark theme.
+- `request_cursor_position()`, `request_terminal_version()` (XTVERSION),
+  `request_device_attributes()` and `request_keyboard_enhancements()`.
+- `set_clipboard(text, primary = false)` and `read_clipboard(primary = false)`: OSC 52, which
+  reaches the local clipboard even over SSH where the terminal allows it.
+- `keyboard(flags)` turns on the Kitty keyboard protocol: `:disambiguate` tells apart keys
+  legacy terminals send alike (Ctrl-I and Tab, Escape and Alt), `:releases` adds
+  `KeyReleaseMsg`s, `:all` reports every key as an escape code, and an Int sets the flags
+  directly. The `"keyboard"` option does the same from the start, and the program turns the
+  flags off again on the way out. Keys keep the names `Terminal::Keys` gives them.
+
+`TerminalProgram::Replies` is the part that pulls answers out of the input before the keys
+are decoded, for a program that reads the terminal itself.
+
+## The cursor
+
+The program hides the cursor. To show it at a place in the view, such as the caret of a
+text field, return a `TerminalProgram::View` from `view()`:
+
+```ruby
+require_cut "terminal_program"
+
+def field_view(text) = TerminalProgram::View.new("Name: #{text}", TerminalProgram::Cursor.new(6 + text.length(), 0, :bar))
+
+field_view("ada").cursor().x()   # => 9
+```
+
+`Cursor.new(x, y, shape = :block, blink = true, color = nil)` takes a column and row from
+the view's top left, a shape (`:block`, `:underline` or `:bar`), whether it blinks, and a
+color (`"#rrggbb"`). The shape and color go back to the terminal's own when the program
+ends.
+
 ## Programs
 
 `TerminalProgram::Program.new(model, options).run()` runs until the program quits and
@@ -153,6 +199,7 @@ the program quit, raised or got a signal. The options are a Hash:
 - `"signals"`: `false` leaves the signal handlers alone.
 - `"input"`: `:tty` (the default) reads the terminal, nil nothing, and a String is read as
   if typed.
+- `"keyboard"`: Kitty keyboard protocol flags, as for `keyboard(flags)`.
 - `"output"`: any object with `write` and `flush` (STDOUT); `TerminalProgram::Recorder`
   collects it. `"size"` gives `[width, height]` when the output isn't a terminal.
 

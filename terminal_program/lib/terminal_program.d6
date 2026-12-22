@@ -40,15 +40,58 @@ require_cut "terminal_paint"
 ## ```
 module TerminalProgram
   ## A key press: `key` is the name `Terminal::Keys` gives it, such as `"a"`, `"enter"`,
-  ## `"ctrl-c"`, `"alt-b"` or `"shift-up"`.
+  ## `"ctrl-c"`, `"alt-b"` or `"shift-up"`. Modifiers come first, in the order ctrl, alt,
+  ## shift, super, hyper, meta.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_program"
+  ##
+  ## key = TerminalProgram::KeyMsg.new("ctrl-shift-up")
+  ## [key.base(), key.ctrl?(), key.alt?(), key.shift?()]   # => ["up", true, false, true]
+  ## ```
   struct KeyMsg(key: String)
     def to_s() -> String = @key
+
+    ## The key without its modifiers.
+    def base() -> String = TerminalProgram.key_parts(@key)[1]
+
+    ## The modifiers held, such as `["ctrl", "shift"]`.
+    def modifiers() -> Array = TerminalProgram.key_parts(@key)[0]
+
+    def ctrl?() -> Bool = self.modifiers().include?("ctrl")
+    def alt?() -> Bool = self.modifiers().include?("alt")
+    def shift?() -> Bool = self.modifiers().include?("shift")
+    def super?() -> Bool = self.modifiers().include?("super")
   end
 
   ## A key released, from terminals with the Kitty keyboard protocol and
-  ## `{"keyboard": :all}`.
+  ## `TerminalProgram.keyboard(:releases)` (or the `"keyboard"` option).
   struct KeyReleaseMsg(key: String)
     def to_s() -> String = @key
+    def base() -> String = TerminalProgram.key_parts(@key)[1]
+    def modifiers() -> Array = TerminalProgram.key_parts(@key)[0]
+    def ctrl?() -> Bool = self.modifiers().include?("ctrl")
+    def alt?() -> Bool = self.modifiers().include?("alt")
+    def shift?() -> Bool = self.modifiers().include?("shift")
+    def super?() -> Bool = self.modifiers().include?("super")
+  end
+
+
+  ## `array[index]`, or nil past either end (d6 raises on an index out of bounds).
+  def self.at(array: Array, index: Int) = index >= 0 && index < array.length() ? array[index] : nil
+  MODIFIERS = ["ctrl", "alt", "shift", "super", "hyper", "meta"]
+
+  ## A key name split into its modifiers and the key: `[["ctrl"], "a"]` for `"ctrl-a"`.
+  def self.key_parts(key: String) -> Array
+    held = []
+    rest = key
+    loop do
+      found = MODIFIERS.find() do |name| rest.start_with?(name + "-") && rest.length() > name.length() + 1 end
+      break if found == nil
+      held.push(found)
+      rest = rest.slice(found.length() + 1, rest.length() - found.length() - 1)
+    end
+    [held, rest]
   end
 
   ## A mouse event at column `x` and row `y`, from 0: `button` is `"left"`, `"middle"`,
@@ -332,4 +375,5 @@ module TerminalProgram
 end
 
 require "./terminal_program/renderer"
+require "./terminal_program/replies"
 require "./terminal_program/program"
