@@ -33,10 +33,31 @@ This installs the cut, and terminal_paint with it; load it with `require_cut "te
 
 ## Rendering
 
-`TerminalMarkdown.render(source, width = 80, theme = nil)` returns the rendered text,
-lines separated by `"\n"`. `width` counts the left margin. Paragraphs, list items and
-quotes wrap at spaces; code blocks are cut, not wrapped, so code keeps its lines. A table
-wider than `width` shortens its widest columns and ends cut cells in "…".
+`TerminalMarkdown.render(source, width = 80, theme = nil, options = {})` returns the
+rendered text, lines separated by `"\n"`. `width` counts the left margin. Paragraphs, list
+items and quotes wrap at spaces; code blocks are cut, not wrapped, so code keeps its lines.
+A table wider than `width` narrows its widest columns and wraps their cells.
+
+`options` changes what's drawn:
+
+- `"emoji"`: `true` turns `:shortcodes:` such as `:tada:` into emoji, from
+  `TerminalMarkdown::EMOJI` (GitHub's common names; add your own to it).
+- `"preserve_newlines"`: `true` keeps single newlines in paragraphs as line breaks.
+- `"base_url"`: what relative links and images resolve against
+  (`TerminalMarkdown.resolve_url(base, target)` does it alone).
+- `"hyperlinks"`: draws links as OSC 8 hyperlinks showing only their text. The default,
+  `:auto`, does so whenever the output has colors; `false` always shows the URL after the
+  text.
+- `"table_wrap"`: `false` cuts table cells that don't fit with "…" instead of wrapping them.
+- `"inline_table_links"`: `true` shows links in table cells where they are. By default a
+  link in a table is numbered, `text[1]`, and its URL listed under the table, so URLs
+  don't widen the columns.
+
+```ruby
+require_cut "terminal_markdown"
+
+TerminalMarkdown.render("Shipped :rocket:\nThanks all", 40, nil, {"emoji": true, "preserve_newlines": true})   # => "  Shipped 🚀\n  Thanks all"
+```
 
 It reads the Markdown the [markdown](https://github.com/diamond-language/d6/tree/main/packages/markdown)
 cut does, and a few extensions:
@@ -45,17 +66,15 @@ cut does, and a few extensions:
   paragraphs, and hard breaks from two trailing spaces or
   a backslash;
 - fenced (```` ``` ```` or `~~~`) and indented code, fenced code highlighted by its
-  language: d6 and Ruby, Python, JavaScript and TypeScript, Go, C and C++, Rust, shell,
-  SQL, JSON and YAML;
+  language (see [Highlighting](#highlighting));
 - bullet and ordered lists, nested by indentation, with `[ ]` and `[x]` task boxes;
 - block quotes, nested, with lazy continuation lines;
 - tables with `:--`, `:-:` and `--:` alignment, and rules;
 - definition lists: a term on its own line, then `: definition` lines;
 - footnotes: `[^label]` shows as `[1]`, numbered in order of use, and the notes
   (`[^label]: text`, more lines indented four spaces) come last under a short rule;
-- inline code, links (shown with their URL), autolinks, images (shown as
-  `Image: alt → url`), `**strong**`, `*emphasis*`, `~~strikethrough~~` and backslash
-  escapes.
+- inline code, links, autolinks, images (shown as `Image: alt → url`), `**strong**`,
+  `*emphasis*`, `~~strikethrough~~` and backslash escapes.
 
 HTML is shown as text.
 
@@ -66,39 +85,66 @@ source = "Cut\n: A d6 package[^1].\n\n[^1]: Published to the registry."
 TerminalMarkdown.render(source, 40)   # => "  Cut\n  → A d6 package[1].\n\n  ────────────────────\n  [1] Published to the registry."
 ```
 
+## Highlighting
+
+Fenced code is colored by its language name: d6 and Ruby, Python, JavaScript and
+TypeScript, Go, C and C++, Rust, Java, Kotlin, Swift, C#, PHP, Lua, Haskell, Elixir, Zig,
+Nim, shell, SQL, JSON, YAML, TOML, INI, Dockerfile, Makefile, diff, HTML and XML, CSS and
+Markdown. Tokens are keywords, strings, comments, numbers, constants, functions (a name
+before `(`), types (built-in type names, and capitalized names where the language
+capitalizes them), operators and punctuation; diff lines are inserted or deleted, and
+the markup and config languages color tags, attributes, sections, keys, selectors and
+properties.
+
 ## Themes
 
-`TerminalMarkdown::Theme.dark()` is the default. `light()` suits a light background,
-`auto()` picks one by `TerminalPaint.dark_background?`, and `plain()` keeps the layout without
-colors. `set(name, value)` returns a copy with one part changed:
+`render` uses the theme the `TERMINAL_MARKDOWN_STYLE` environment variable names, a
+built-in theme or the path of a JSON style file, and `dark` when it's unset. The built-in
+themes are `dark`, `light`, `auto` (dark or light by `TerminalPaint.dark_background?`),
+`plain` (the layout without colors), `notty` (the same, for output that isn't a terminal),
+`ascii` (no colors and no box drawing: `*` bullets, `[x]` tasks, `+-+` tables),
+`dracula`, `pink` and `tokyo_night`. `TerminalMarkdown::Theme.named(name)` finds one by
+name, and `set(name, value)` returns a copy with one part changed:
 
 ```ruby
 require_cut "terminal_markdown"
 
 compact = TerminalMarkdown::Theme.plain().set("margin", 0).set("bullet", "-")
 TerminalMarkdown.render("* tea\n* cake", 20, compact)   # => "- tea\n- cake"
+TerminalMarkdown::Theme.named("ascii").get("task_done")   # => "[x] "
 ```
+
+`Theme.from_json(text)` and `Theme.from_file(path)` read a style in
+[Glamour's JSON format](https://github.com/charmbracelet/glamour/tree/master/styles), so
+Glamour styles work as they are: `document`, `paragraph`, `heading` and `h1` to `h6`,
+`emph`, `strong`, `strikethrough`, `block_quote`, `hr`, `item`, `task`, `link`,
+`link_text`, `image`, `code`, `code_block` with its `chroma` token colors, `table` and
+`definition_term`, each with `color`, `background_color`, `bold`, `italic`, `underline`,
+`crossed_out`, `faint`, `inverse` and `blink`. Keys it doesn't use are ignored.
 
 The styles are `TerminalPaint::Style`s named `heading1` to `heading6`, `text`, `strong`,
 `emphasis`, `strikethrough`, `code`, `code_block`, `link`, `link_text`, `image`, `quote`,
 `rule`, `bullet_style`, `task`, `table_header`, `table_border`, `footnote`,
 `definition_term` and `definition_marker_style`, and for code `syntax_keyword`,
-`syntax_string`, `syntax_comment`, `syntax_number` and `syntax_constant`. The other
-settings are `bullet` (`"•"`), `quote_bar` (`"│ "`), `rule_char` (`"─"`),
-`heading_prefix` (`true` shows `## ` before level 2 and down), `code_indent` (2),
-`margin` (2) and `definition_marker` (`"→ "`).
+`syntax_string`, `syntax_comment`, `syntax_number`, `syntax_constant`, `syntax_function`,
+`syntax_type`, `syntax_operator`, `syntax_punctuation`, `syntax_inserted` and
+`syntax_deleted`. The other settings are `bullet` (`"•"`), `quote_bar` (`"│ "`),
+`rule_char` (`"─"`), `heading_prefix` (`true` shows `## ` before level 2 and down),
+`code_indent` (2), `margin` (2), `definition_marker` (`"→ "`), `task_done` (`"[✓] "`),
+`task_open` (`"[ ] "`) and `table_chars` (a `TerminalPaint::Border`).
 
 ## Lower level
 
 `TerminalMarkdown::Parser.new().parse(source)` returns the document as Hashes, one per
 block, each with a `"type"`: `heading`, `paragraph`, `code`, `quote`, `list`, `rule`,
 `table`, `definitions`, `html` or, last, `footnotes`.
-`TerminalMarkdown::Renderer.new(theme).document(blocks, width)` draws them,
+`TerminalMarkdown::Renderer.new(theme, options).document(blocks, width)` draws them,
 `TerminalMarkdown::Inline.new(theme).render(text)` styles one line of inline Markdown, and
 `TerminalMarkdown::Highlight.tokens(language, code)` splits code into styled tokens.
 
 ## Differences from Glamour
 
-- Highlighting knows a dozen languages by keyword, string, comment and number, where
-  Glamour uses Chroma's lexers for hundreds.
-- Themes are d6 values, not JSON style files, and colors follow `TerminalPaint.profile`.
+- Highlighting knows about thirty languages by hand-written rules, where Glamour uses
+  Chroma's lexers for hundreds.
+- Colors follow `TerminalPaint.profile`, so the same theme degrades to 256 or 16 colors.
+- Word wrapping in table cells breaks at spaces and, for a word wider than its column, mid-word.
