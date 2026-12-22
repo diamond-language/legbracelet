@@ -21,6 +21,9 @@ module TerminalPaint
                 "column": true, "row": false}
       @style_func = nil
       @width = nil
+      @height = nil
+      @offset = 0
+      @wrap = true
     end
 
     def headers(*cells)
@@ -73,6 +76,33 @@ module TerminalPaint
       self
     end
 
+    ## The most lines the table may take, borders included. Rows that don't fit are left
+    ## out, and a row of "…" shows there are more; the headers always stay.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## table = TerminalPaint::Table.new().border(TerminalPaint::Border.ascii()).rows([["a"], ["b"], ["c"]]).height(4)
+    ## table.render()   # => "+---+\n| a |\n| … |\n+---+"
+    ## ```
+    def height(n: Int)
+      @height = n
+      self
+    end
+
+    ## Skips the first `n` rows (not the headers), for scrolling.
+    def offset(n: Int)
+      @offset = [n, 0].max()
+      self
+    end
+
+    ## Whether long cells wrap onto more lines (they do by default). With `false`, each line
+    ## of a cell is cut to its column with "…".
+    def wrap(on: Bool)
+      @wrap = on
+      self
+    end
+
     def cell_style(row: Int, column: Int) -> TerminalPaint::Style
       return @style_func.call(row, column) if @style_func != nil
       base = TerminalPaint::Style.new().padding(0, 1)
@@ -98,7 +128,8 @@ module TerminalPaint
       return "" if grid.empty?()
       count = grid[0][1].length()
 
-      # Natural widths from each cell as its style draws it.
+      # Natural widths from each cell as its style draws it, scrolled-off rows included so
+      # the columns hold still while scrolling.
       widths = Array.new(count, 0)
       grid.each() do |entry|
         entry[1].each_with_index() do |cell, column|
@@ -108,19 +139,60 @@ module TerminalPaint
       end
       widths = self.fit(widths) if @width != nil
 
-      lines = []
-      lines.push(self.rule(widths, @border.top_left(), @border.middle_top(), @border.top_right(), @border.top())) if @sides["top"]
-      grid.each_with_index() do |entry, index|
-        if index > 0
-          after_header = grid[index - 1][0] == HEADER
-          if (after_header && @sides["header"]) || (!after_header && @sides["row"])
-            lines.push(self.rule(widths, @border.middle_left(), @border.middle(), @border.middle_right(), @border.top()))
-          end
-        end
-        lines = lines + self.draw_row(entry[0], entry[1], widths)
+      header = grid[0][0] == HEADER ? grid[0] : nil
+      body = header == nil ? grid : grid.drop(1)
+      body = body.drop(@offset)
+
+      head = []
+      head.push(self.rule(widths, @border.top_left(), @border.middle_top(), @border.top_right(), @border.top())) if @sides["top"]
+      if header != nil
+        head = head + self.draw_row(HEADER, header[1], widths)
+        head.push(self.middle_rule(widths)) if @sides["header"] && !body.empty?()
       end
-      lines.push(self.rule(widths, @border.bottom_left(), @border.middle_bottom(), @border.bottom_right(), @border.bottom())) if @sides["bottom"]
-      lines.join("\n")
+      tail = []
+      tail.push(self.rule(widths, @border.bottom_left(), @border.middle_bottom(), @border.bottom_right(), @border.bottom())) if @sides["bottom"]
+
+      # Each row's lines, with the rule above it, kept apart so rows that don't fit in
+      # the height can be dropped whole.
+      blocks = []
+      overflow = false
+      body.each_with_index() do |entry, index|
+        block = []
+        block.push(self.middle_rule(widths)) if index > 0 && @sides["row"]
+        block = block + self.draw_row(entry[0], entry[1], widths)
+        if @height != nil && head.length() + blocks.flatten().length() + block.length() + tail.length() > @height
+          overflow = true
+          break
+        end
+        blocks.push(block)
+      end
+      if overflow
+        # A row of "…" says there are more rows than fit.
+        more = []
+        more.push(self.middle_rule(widths)) if !blocks.empty?() && @sides["row"]
+        more = more + self.draw_row(body[0][0], Array.new(count, "…"), widths)
+        while !blocks.empty?() && head.length() + blocks.flatten().length() + more.length() + tail.length() > @height
+          blocks.pop()
+        end
+        more = more.drop(1) if blocks.empty?() && @sides["row"]
+        blocks.push(more) if head.length() + blocks.flatten().length() + more.length() + tail.length() <= @height
+      end
+      (head + blocks.flatten() + tail).join("\n")
+    end
+
+    def middle_rule(widths: Array) -> String
+      self.rule(widths, @border.middle_left(), @border.middle(), @border.middle_right(), @border.top())
+    end
+
+    # Each line of `cell` cut to `width` columns, ending in "…" where it was cut.
+    def cut(cell: String, width: Int) -> String
+      TerminalPaint.lines(cell).map() do |line|
+        if TerminalPaint.width(line) <= width || width <= 0
+          line
+        else
+          TerminalPaint.truncate(line, width - 1) + "…"
+        end
+      end.join("\n")
     end
 
     def to_s() -> String = self.render()
@@ -154,7 +226,9 @@ module TerminalPaint
     # tallest.
     def draw_row(row: Int, cells: Array, widths: Array) -> Array
       blocks = cells.map_with_index() do |cell, column|
-        TerminalPaint.lines(self.cell_style(row, column).width(widths[column]).render(cell))
+        style = self.cell_style(row, column)
+        cell = self.cut(cell, widths[column] - style.get_horizontal_padding()) unless @wrap
+        TerminalPaint.lines(style.width(widths[column]).render(cell))
       end
       height = 0
       blocks.each() do |block| height = [height, block.length()].max() end

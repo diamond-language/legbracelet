@@ -2,12 +2,12 @@
   "cuts": [
     {
       "archive": "terminal_paint.tar",
-      "code_sha256": "554a8bdfb58b496be4b35381a9f4c77c250572be33979cf059628653f19477c5",
+      "code_sha256": "95b46c0dee2e25e30392b8724d35f813b7985e6e674ac402de03323241e63395",
       "dependencies": {},
       "name": "terminal_paint",
-      "sha256": "aec78b1273a07c4e805dc3cdf701bc9632bb9343561bc1884a801dd7ebb10a23",
-      "size": 66048,
-      "version": "0.1.0"
+      "sha256": "b88891c06137c5b3723f849744c90d1ff06d1ad40863d9db2059fd184dadedeb",
+      "size": 125952,
+      "version": "0.2.0"
     },
     {
       "archive": "terminal_markdown.tar",
