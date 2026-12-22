@@ -1,0 +1,225 @@
+# Tests for the terminal_program cut. `bash test.sh` runs them in a project with the
+# local cuts installed. Programs run with scripted input and a Recorder for output, so
+# nothing needs a terminal.
+
+require_cut "terminal_program"
+
+STATS = {"checks" => 0, "failures" => 0}
+
+def check(name: String, expected, actual)
+  STATS["checks"] += 1
+  return if actual == expected
+  STATS["failures"] += 1
+  puts("FAIL #{name}")
+  puts("  expected: #{expected.inspect()}")
+  puts("  actual:   #{actual.inspect()}")
+end
+
+TerminalPaint.use_profile(:none)
+
+# A model that records what it hears, runs the commands its script gives it, and quits on
+# "q" or after the message named by `stop`.
+class Logger
+  attr log: Array
+
+  def initialize(start = nil, stop = nil)
+    @log = []
+    @start = start
+    @stop = stop
+  end
+
+  def init() = @start
+
+  def update(msg)
+    @log.push(Logger.describe(msg))
+    return TerminalProgram.quit() if msg.is_a?(TerminalProgram::KeyMsg) && msg.key() == "q"
+    return TerminalProgram.quit() if @stop != nil && Logger.describe(msg) == @stop
+    nil
+  end
+
+  def view() = "log: #{@log.length()}"
+
+  def self.describe(msg) -> String
+    return "key:#{msg.key()}" if msg.is_a?(TerminalProgram::KeyMsg)
+    return "tick:#{msg.tag()}" if msg.is_a?(TerminalProgram::TickMsg)
+    return "size:#{msg.width()}x#{msg.height()}" if msg.is_a?(TerminalProgram::WindowSizeMsg)
+    return "exec:#{msg.status()}:#{msg.tag()}" if msg.is_a?(TerminalProgram::ExecMsg)
+    return "paste:#{msg.text()}" if msg.is_a?(TerminalProgram::PasteMsg)
+    return "mouse:#{msg.button()}:#{msg.x()}:#{msg.y()}" if msg.is_a?(TerminalProgram::MouseMsg)
+    return msg if msg.is_a?(String)
+    msg.class().to_s().split("::")[-1]
+  end
+end
+
+def quiet(input = nil, extra: Hash = {}) -> Hash
+  {"input": input, "output": TerminalProgram::Recorder.new(), "signals": false}.merge(extra)
+end
+
+def run_log(start = nil, stop = nil, input = nil, extra: Hash = {}) -> Array
+  TerminalProgram::Program.new(Logger.new(start, stop), quiet(input, extra)).run().log()
+end
+
+# Keys and messages.
+check("first message is the size", ["size:80x24", "key:q"], run_log(nil, nil, "q"))
+check("size option", ["size:100x30", "key:q"], run_log(nil, nil, "q", {"size": [100, 30]}))
+check("keys in order", ["size:80x24", "key:a", "key:up", "key:ctrl-c", "key:q"], run_log(nil, nil, "a\e[A\x03q"))
+check("lone escape", ["size:80x24", "key:escape"], run_log(nil, "key:escape", "\e"))
+check("paste messages", ["size:80x24", "PasteStartMsg", "paste:hi\nthere", "PasteEndMsg", "key:q"],
+  run_log(nil, nil, "\e[200~hi\rthere\e[201~q"))
+check("focus messages", ["size:80x24", "FocusMsg", "BlurMsg", "key:q"], run_log(nil, nil, "\e[I\e[Oq"))
+check("mouse message", ["size:80x24", "mouse:left:4:2", "key:q"], run_log(nil, nil, "\e[<0;5;3Mq"))
+wheel = TerminalProgram.messages_for("mouse:ctrl+wheel-up:press:0:0")[0]
+check("wheel", [true, true, "press"], [wheel.wheel?(), wheel.ctrl(), wheel.action()])
+check("key to_s", "enter", TerminalProgram::KeyMsg.new("enter").to_s())
+
+# Timers.
+check("tick", ["size:80x24", "tick:t"], run_log(TerminalProgram.tick(0.01, "t"), "tick:t"))
+class Clock
+  attr time: Float
+
+  def initialize()
+    @time = 0.0
+  end
+
+  def init() = TerminalProgram.every(0.05, "beat")
+  def view() = ""
+
+  def update(msg)
+    return nil unless msg.is_a?(TerminalProgram::TickMsg)
+    @time = msg.time()
+    TerminalProgram.quit()
+  end
+end
+clock = TerminalProgram::Program.new(Clock.new(), quiet()).run()
+offset = clock.time() - (clock.time() / 0.05).floor() * 0.05
+check("every lands on the clock", true, offset < 0.02 || offset > 0.045)
+def custom_tick(time) = "custom at #{time > 0}"
+check("tick with a callable", ["size:80x24", "custom at true"], run_log(TerminalProgram.tick(0.0, custom_tick), "custom at true"))
+
+# Batches and sequences.
+fast_slow = TerminalProgram.batch([TerminalProgram.tick(0.04, "slow"), nil, TerminalProgram.tick(0.01, "fast")])
+check("batch runs together", ["size:80x24", "tick:fast", "tick:slow"], run_log(fast_slow, "tick:slow"))
+check("batch of nils", nil, TerminalProgram.batch([nil, nil]))
+check("batch of one", :tick, TerminalProgram.batch([TerminalProgram.tick(1)]).kind())
+in_order = TerminalProgram.sequence([TerminalProgram.tick(0.03, "a"), TerminalProgram.message("b"), TerminalProgram.tick(0.0, "c")])
+check("sequence waits", ["size:80x24", "tick:a", "b", "tick:c"], run_log(in_order, "tick:c"))
+nested = TerminalProgram.sequence([TerminalProgram.batch([TerminalProgram.tick(0.03, "x"), TerminalProgram.tick(0.01, "y")]),
+                                   TerminalProgram.message("z")])
+check("sequence waits for a batch", ["size:80x24", "tick:y", "tick:x", "z"], run_log(nested, "z"))
+inner = TerminalProgram.sequence([TerminalProgram.tick(0.02, "in1"), TerminalProgram.message("in2")])
+outer = TerminalProgram.sequence([inner, TerminalProgram.message("out")])
+check("sequence in a sequence", ["size:80x24", "tick:in1", "in2", "out"], run_log(outer, "out"))
+
+# Work on other threads.
+def slow_square(n: Int)
+  sleep(0.01)
+  "square #{n * n}"
+end
+check("perform", ["size:80x24", "square 49"], run_log(TerminalProgram.perform(slow_square, [7]), "square 49"))
+def follow_up() = TerminalProgram.message("followed")
+check("perform returns a command", ["size:80x24", "followed"], run_log(TerminalProgram.perform(follow_up), "followed"))
+then_after = TerminalProgram.sequence([TerminalProgram.perform(slow_square, [3]), TerminalProgram.message("after")])
+check("sequence waits for a thread", ["size:80x24", "square 9", "after"], run_log(then_after, "after"))
+
+# Commands that run programs, and suspending.
+check("exec", ["size:80x24", "exec:3:job"], run_log(TerminalProgram.exec(["sh", "-c", "exit 3"], "job"), "exec:3:job"))
+def exec_done(status: Int) = "editor exited #{status}"
+check("exec with a callable", ["size:80x24", "editor exited 0"], run_log(TerminalProgram.exec(["true"], exec_done), "editor exited 0"))
+check("suspend then resume", ["size:80x24", "ResumeMsg"], run_log(TerminalProgram.suspend(), "ResumeMsg"))
+
+# Ending.
+program = TerminalProgram::Program.new(Logger.new(TerminalProgram.interrupt()), quiet())
+program.run()
+check("interrupt", true, program.interrupted?())
+program = TerminalProgram::Program.new(Logger.new(), quiet())
+program.send("hello")
+program.kill()
+check("send before run", ["size:80x24", "hello"], program.run().log())
+check("killed", true, program.killed?())
+def keep_open(model, msg)
+  return msg unless msg.is_a?(TerminalProgram::QuitMsg)
+  model.log().include?("key:refused") ? msg : TerminalProgram::KeyMsg.new("refused")
+end
+check("filter", ["size:80x24", "key:q", "key:refused"], run_log(nil, "key:refused", "q", {"filter": keep_open}))
+
+class Replacer
+  attr generation: Int
+
+  def initialize(generation: Int = 0)
+    @generation = generation
+  end
+
+  def init() = nil
+  def view() = "generation #{@generation}"
+
+  def update(msg)
+    return [Replacer.new(@generation + 1), TerminalProgram.quit()] if msg.is_a?(TerminalProgram::KeyMsg)
+    nil
+  end
+end
+check("update replaces the model", 1, TerminalProgram::Program.new(Replacer.new(), quiet("k")).run().generation())
+
+class Broken
+  def init() = nil
+  def view() = ""
+  def update(msg) = 42
+end
+check("update must return a command", true, begin
+  TerminalProgram::Program.new(Broken.new(), quiet()).run()
+  false
+rescue problem: TypeError
+  true
+end)
+
+# On another thread.
+background = TerminalProgram::Program.new(Logger.new(), quiet()).start()
+background.send("from main")
+background.quit()
+check("start and wait", ["size:80x24", "from main"], background.wait().log())
+released = TerminalProgram::Program.new(Logger.new(), {"input": nil, "output": TerminalProgram::Recorder.new(), "signals": false}).start()
+released.release_terminal()
+released.send("while released")
+released.restore_terminal()
+released.quit()
+check("release and restore", ["size:80x24", "while released"], released.wait().log())
+
+# Drawing.
+out = TerminalProgram::Recorder.new()
+TerminalProgram::Program.new(Logger.new(), {"input": "q", "output": out, "signals": false}).run()
+check("draws, then leaves the cursor below", "\e[?25l\e[?2004h\rlog: 2\e[K\r\n\e[?2004l\e[?25h", out.text())
+out = TerminalProgram::Recorder.new()
+TerminalProgram::Program.new(Logger.new(), {"input": "q", "output": out, "signals": false, "alt_screen": true, "paste": false}).run()
+check("alternate screen", "\e[?25l\e[?1049h\e[2J\e[H\e[Hlog: 2\e[K\e[?1049l\e[?25h", out.text())
+out = TerminalProgram::Recorder.new()
+TerminalProgram::Program.new(Logger.new(TerminalProgram.println("hello")), {"input": "q", "output": out, "signals": false, "paste": false}).run()
+check("println above the view", true, out.text().include?("\r\e[Jhello\r\nlog: "))
+out = TerminalProgram::Recorder.new()
+TerminalProgram::Program.new(Logger.new(TerminalProgram.println("plain")), {"input": "q", "output": out, "signals": false, "renderer": false}).run()
+check("println without a renderer", "plain\r\n", out.text())
+out = TerminalProgram::Recorder.new()
+TerminalProgram::Program.new(Logger.new(TerminalProgram.batch([TerminalProgram.set_window_title("T"), TerminalProgram.mouse(:cells)])),
+  {"input": "q", "output": out, "signals": false, "paste": false}).run()
+check("title and mouse", true, out.text().include?("\e]2;T\a\e[?1000h\e[?1002h\e[?1006h"))
+check("mouse off at the end", true, out.text().include?("\e[?1006l\e[?1002l\e[?1000l"))
+
+# The renderer alone.
+out = TerminalProgram::Recorder.new()
+renderer = TerminalProgram::Renderer.new(out)
+renderer.draw("one\ntwo\nthree", 80, 24)
+renderer.draw("one", 80, 24)
+check("shrinking clears below", "\rone\e[K\r\ntwo\e[K\r\nthree\e[K\e[2A\r\r\n\e[J\e[1A", out.text())
+out = TerminalProgram::Recorder.new()
+renderer = TerminalProgram::Renderer.new(out)
+renderer.draw("abcdef\n1\n2\n3", 3, 2)
+check("cut to the size", "\r2\e[K\r\n3\e[K", out.text())
+check("rendered lines", 2, renderer.rendered())
+out = TerminalProgram::Recorder.new()
+renderer = TerminalProgram::Renderer.new(out)
+renderer.draw("abcdef", 3, 2)
+check("cut to the width", "\rabc\e[K", out.text())
+renderer.repaint()
+renderer.draw("abcdef", 3, 2)
+check("repaint rewrites", "\rabc\e[K\rabc\e[K", out.text())
+
+puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
+exit(1) if STATS["failures"] > 0

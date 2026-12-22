@@ -1,0 +1,335 @@
+require_cut "terminal"
+require_cut "terminal_paint"
+
+## Full-screen and inline terminal programs as a model, an update and a view, in the design
+## of Charm's Bubble Tea. A model is any object with three methods:
+##
+## - `init()` returns a `TerminalProgram::Cmd` to run at the start, or nil.
+## - `update(msg)` takes a message (a key, a click, a resize, a timer, a result) and returns
+##   a `Cmd` or nil, changing the model in place, or `[new_model, cmd]` to replace it.
+## - `view()` returns what to draw, as a String of lines.
+##
+## `TerminalProgram::Program.new(model).run()` reads the terminal, sends each message to
+## `update`, and redraws the view, at most `fps` times a second and only the lines that
+## changed. Commands are the program's side effects: timers, work on another thread,
+## printing above the view, running an editor, quitting.
+##
+## ```ruby
+## require_cut "terminal_program"
+##
+## class Counter
+##   def initialize()
+##     @count = 0
+##   end
+##
+##   def init() = nil
+##
+##   def update(msg)
+##     return nil unless msg.is_a?(TerminalProgram::KeyMsg)
+##     return TerminalProgram.quit() if msg.key() == "q"
+##     @count += 1 if msg.key() == "up"
+##     nil
+##   end
+##
+##   def view() = "Count: #{@count}"
+##   def count() = @count
+## end
+##
+## program = TerminalProgram::Program.new(Counter.new(), {"input": "\e[A\e[Aq", "output": TerminalProgram::Recorder.new()})
+## program.run().count()   # => 2
+## ```
+module TerminalProgram
+  ## A key press: `key` is the name `Terminal::Keys` gives it, such as `"a"`, `"enter"`,
+  ## `"ctrl-c"`, `"alt-b"` or `"shift-up"`.
+  struct KeyMsg(key: String)
+    def to_s() -> String = @key
+  end
+
+  ## A key released, from terminals with the Kitty keyboard protocol and
+  ## `{"keyboard": :all}`.
+  struct KeyReleaseMsg(key: String)
+    def to_s() -> String = @key
+  end
+
+  ## A mouse event at column `x` and row `y`, from 0: `button` is `"left"`, `"middle"`,
+  ## `"right"`, `"wheel-up"`, `"wheel-down"`, `"wheel-left"`, `"wheel-right"` or `"none"`
+  ## (a move with no button), and `action` `"press"`, `"release"`, `"drag"` or `"move"`.
+  struct MouseMsg(button: String, action: String, x: Int, y: Int, shift: Bool, alt: Bool, ctrl: Bool)
+    ## Whether this is the wheel turning.
+    def wheel?() -> Bool = @button.start_with?("wheel")
+  end
+
+  ## The terminal's size in columns and rows: sent at the start, after each resize, and for
+  ## `TerminalProgram.window_size()`.
+  struct WindowSizeMsg(width: Int, height: Int)
+  end
+
+  ## Text pasted while bracketed paste is on (`{"paste": true}`, the default), between a
+  ## `PasteStartMsg` and a `PasteEndMsg`.
+  struct PasteMsg(text: String)
+  end
+
+  ## A timer from `tick` or `every` went off: `time` is the wall-clock time, in seconds since
+  ## the epoch, and `tag` the value the timer was given.
+  class TickMsg
+    attr time: Float
+    attr tag
+
+    def initialize(time: Float, tag)
+      @time = time
+      @tag = tag
+    end
+  end
+
+  ## A command from `exec` finished with exit status `status`; `tag` is the value `exec` was
+  ## given.
+  class ExecMsg
+    attr status: Int
+    attr tag
+
+    def initialize(status: Int, tag)
+      @status = status
+      @tag = tag
+    end
+  end
+
+  ## The terminal gained focus (with `{"focus": true}`).
+  class FocusMsg
+  end
+
+  ## The terminal lost focus (with `{"focus": true}`).
+  class BlurMsg
+  end
+
+  ## A paste starts.
+  class PasteStartMsg
+  end
+
+  ## A paste ended.
+  class PasteEndMsg
+  end
+
+  ## Ends the program. `TerminalProgram.quit()` sends it, and so do SIGTERM and SIGHUP.
+  class QuitMsg
+  end
+
+  ## Ends the program as interrupted (`interrupted?` on the program). SIGINT sends it, and
+  ## `TerminalProgram.interrupt()`.
+  class InterruptMsg
+  end
+
+  ## Suspends the program to the shell, as Ctrl-Z does elsewhere; `TerminalProgram.suspend()`
+  ## sends it.
+  class SuspendMsg
+  end
+
+  ## The program came back after a suspend.
+  class ResumeMsg
+  end
+
+
+  # Gives the terminal up until a RestoreMsg, for Program#release_terminal.
+  class ReleaseMsg
+  end
+
+  # Takes the terminal back, for Program#restore_terminal.
+  class RestoreMsg
+  end
+  # Ends the program at once, without a last draw.
+  class KillMsg
+  end
+
+  ## A side effect for the program to run, made by the module functions such as `tick`,
+  ## `batch` and `quit`. `kind` names it and `args` holds its values.
+  class Cmd
+    attr kind: Symbol
+    attr args: Array
+
+    def initialize(kind: Symbol, args: Array = [])
+      @kind = kind
+      @args = args
+    end
+  end
+
+  ## Runs `cmds` at once, each finishing in its own time. nil entries are skipped, and a batch
+  ## of none is nil.
+  def self.batch(cmds: Array)
+    kept = cmds.compact()
+    return nil if kept.empty?()
+    kept.length() == 1 ? kept[0] : TerminalProgram::Cmd.new(:batch, [kept])
+  end
+
+  ## Runs `cmds` one after another: each starts once the one before has delivered its
+  ## message.
+  def self.sequence(cmds: Array)
+    kept = cmds.compact()
+    return nil if kept.empty?()
+    TerminalProgram::Cmd.new(:sequence, [kept])
+  end
+
+  ## Delivers `msg` to `update`, as if it had arrived.
+  def self.message(msg) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:message, [msg])
+
+  ## A `TickMsg` after `seconds`. `tag` goes in the message, or, when it's a Callable, is
+  ## called with the time and its result is the message. One tick fires once: return
+  ## another from `update` to keep ticking.
+  def self.tick(seconds, tag = nil) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:tick, [seconds * 1.0, tag])
+
+  ## Like `tick`, but fires when the wall clock reaches the next whole multiple of
+  ## `seconds`, so a clock ticking every second changes on the second.
+  def self.every(seconds, tag = nil) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:every, [seconds * 1.0, tag])
+
+  ## Calls `callable` with `args` on another thread and delivers what it returns: a message,
+  ## a `Cmd` to run, or nil for nothing. The callable is copied to the thread, so it must not
+  ## capture local variables (a method or top-level def works), and its arguments and result
+  ## are copied too.
+  def self.perform(callable, args: Array = []) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:perform, [callable, args])
+
+  ## Ends the program.
+  def self.quit() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:message, [TerminalProgram::QuitMsg.new()])
+
+  ## Ends the program as interrupted.
+  def self.interrupt() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:message, [TerminalProgram::InterruptMsg.new()])
+
+  ## Suspends the program to the shell; a `ResumeMsg` follows when it's brought back.
+  def self.suspend() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:message, [TerminalProgram::SuspendMsg.new()])
+
+  ## A `WindowSizeMsg` with the terminal's size now.
+  def self.window_size() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:window_size)
+
+  ## Clears the screen and draws the view again.
+  def self.clear_screen() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:clear_screen)
+
+  ## Switches to the alternate screen, where the view takes the whole terminal.
+  def self.enter_alt_screen() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:alt_screen, [true])
+
+  ## Switches back from the alternate screen to drawing the view inline.
+  def self.exit_alt_screen() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:alt_screen, [false])
+
+  ## Hides the cursor (the program hides it at the start).
+  def self.hide_cursor() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:cursor, [false])
+
+  ## Shows the cursor.
+  def self.show_cursor() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:cursor, [true])
+
+  ## Sets the terminal window's title.
+  def self.set_window_title(title: String) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:title, [title])
+
+  ## Turns mouse reports on: `:cells` for clicks, the wheel and drags, `:all` for every
+  ## move too, nil or false for off.
+  def self.mouse(mode) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:mouse, [mode])
+
+  ## Turns bracketed paste on or off.
+  def self.bracketed_paste(on: Bool) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:mode, ["paste", on])
+
+  ## Turns focus reports (`FocusMsg` and `BlurMsg`) on or off.
+  def self.report_focus(on: Bool) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:mode, ["focus", on])
+
+  ## Prints `text` above the view, where it stays when the view redraws, as a log. Only
+  ## inline programs print: on the alternate screen it's dropped.
+  def self.println(text = "") -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:println, [text.to_s()])
+
+  ## Prints `template` filled in with `values` (`String#format`) above the view.
+  def self.printf(template: String, values: Array) -> TerminalProgram::Cmd = TerminalProgram.println(template.format(values))
+
+  ## Gives the terminal to the command `argv`, such as an editor, until it exits, then takes
+  ## it back and delivers an `ExecMsg` with its exit status. `tag` goes in the message, or,
+  ## when it's a Callable, is called with the status and its result is the message.
+  def self.exec(argv: Array, tag = nil) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:exec, [argv, tag])
+
+  ## Writes `sequence` to the terminal as it is: for escape sequences this cut doesn't make.
+  def self.raw(sequence: String) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:raw, [sequence])
+
+  ## The messages a key name from `Terminal::Keys` stands for: a paste is three, the others
+  ## one.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_program"
+  ##
+  ## TerminalProgram.messages_for("enter")[0].key()   # => "enter"
+  ## TerminalProgram.messages_for("mouse:left:press:4:2")[0].x()   # => 4
+  ## ```
+  def self.messages_for(key: String) -> Array
+    return [TerminalProgram::FocusMsg.new()] if key == "focus-in"
+    return [TerminalProgram::BlurMsg.new()] if key == "focus-out"
+    if key.start_with?("paste:")
+      text = key.slice(6, key.length() - 6)
+      return [TerminalProgram::PasteStartMsg.new(), TerminalProgram::PasteMsg.new(text), TerminalProgram::PasteEndMsg.new()]
+    end
+    mouse = Terminal::Mouse.parse(key)
+    if mouse != nil
+      return [TerminalProgram::MouseMsg.new(mouse["button"], mouse["action"], mouse["x"], mouse["y"],
+                                            mouse["shift"], mouse["alt"], mouse["ctrl"])]
+    end
+    [TerminalProgram::KeyMsg.new(key)]
+  end
+
+  # Signal state shared with the handlers, which stay installed once installed: with no
+  # program running they end the process as the signal would have.
+  SIGNALS = {"installed": false, "running": false, "winch": false, "int": false, "term": false}
+
+  def self.install_signals()
+    return nil if SIGNALS["installed"]
+    SIGNALS["installed"] = true
+    state = SIGNALS
+    def on_winch()
+      state["winch"] = true
+    end
+    def on_int()
+      exit(130) unless state["running"]
+      state["int"] = true
+    end
+    def on_term()
+      exit(143) unless state["running"]
+      state["term"] = true
+    end
+    def on_hup()
+      exit(129) unless state["running"]
+      state["term"] = true
+    end
+    Signal.trap("WINCH", on_winch)
+    Signal.trap("INT", on_int)
+    Signal.trap("TERM", on_term)
+    Signal.trap("HUP", on_hup)
+  end
+
+  ## Collects what a program writes, for tests and programs that draw somewhere other than
+  ## the terminal: pass one as the `"output"` option.
+  class Recorder
+    def initialize()
+      @text = StringBuilder.new()
+    end
+
+    def write(text: String) -> Int
+      @text.append(text)
+      text.length()
+    end
+
+    def flush() = self
+
+    ## Everything written so far.
+    def text() -> String = @text.to_s()
+  end
+
+  # A sequence waiting on its commands: when `count` drops to 0, the rest of `cmds` from
+  # `resume` runs, then `parent` hears that the sequence finished.
+  class Waiter
+    attr count: Int
+    attr cmds: Array
+    attr resume: Int
+    attr parent
+
+    def initialize(cmds: Array, resume: Int, parent)
+      @count = 0
+      @cmds = cmds
+      @resume = resume
+      @parent = parent
+    end
+
+    def add() = @count += 1
+    def finish() = @count -= 1
+  end
+end
+
+require "./terminal_program/renderer"
+require "./terminal_program/program"
