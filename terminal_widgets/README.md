@@ -4,7 +4,7 @@ Components for terminal programs: a text input and a text area, a scrolling view
 list with filtering, a table, a file picker, a spinner, a progress bar, a stopwatch and a
 timer, a paginator and key help, with mouse input. It ports the design of Charm's
 [Bubbles](https://github.com/charmbracelet/bubbles) (MIT) to d6, and draws with the
-[terminal_paint](https://github.com/diamond-language/d6/tree/main/packages/terminal_paint) cut. Needs d6 2.5.0 or later.
+[terminal_paint](https://github.com/diamond-language/legbracelet/tree/main/terminal_paint) cut. Needs d6 2.5.0 or later.
 
 Every widget is a plain object with two methods that matter:
 

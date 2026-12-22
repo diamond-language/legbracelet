@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Requires d6 on PATH, or DIAMOND_BIN pointing at one
-# (`make test-terminal-paint-package` from the repo root sets this up).
+# (`make test` from the repo root sets this up).
 d6="${DIAMOND_BIN:-d6}"
 cd "$(dirname "$0")"
 

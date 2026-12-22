@@ -2,7 +2,7 @@
 
 Markdown drawn for the terminal: headings, emphasis, inline code, links, lists with task
 boxes, block quotes, highlighted code, tables, definition lists and footnotes, wrapped to a width and styled with the
-[terminal_paint](https://github.com/diamond-language/d6/tree/main/packages/terminal_paint) cut. Use it for a
+[terminal_paint](https://github.com/diamond-language/legbracelet/tree/main/terminal_paint) cut. Use it for a
 README in a CLI's help, release notes, or messages in a chat client. It ports the design
 of Charm's [Glamour](https://github.com/charmbracelet/glamour) (MIT) to d6. Needs d6 2.5.0
 or later.

@@ -1,0 +1,16 @@
+# Prints, as a JSON object of name => range, the dependencies of the named cuts that are not
+# themselves among them: the cuts tools/install_local_cuts.sh fetches from the registry.
+# Prints nothing when there are none.
+#
+#   d6 tools/external_dependencies.d6 ROOT CUT...
+root = ARGV[0]
+local_names = ARGV.drop(1)
+external = {}
+local_names.each() do |name|
+  manifest = JSON.parse(File.read(File.join(root, name, "Cutfile")))
+  dependencies = manifest["dependencies"] || {}
+  dependencies.each() do |dependency, range|
+    external[dependency] = range unless local_names.include?(dependency)
+  end
+end
+puts(JSON.stringify(external)) unless external.empty?()

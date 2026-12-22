@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest d6 the cuts accept, and the latest release.
+        d6: ['2.5.2', 'latest']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install d6
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ matrix.d6 }}" = latest ]; then
+            tag=$(gh release view --repo diamond-language/d6 --json tagName -q .tagName)
+          else
+            tag=v${{ matrix.d6 }}
+          fi
+          version=${tag#v}
+          gh release download "$tag" --repo diamond-language/d6 -p "d6-$version-linux-x86_64.tar.gz" -D "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/d6-$version-linux-x86_64.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/d6-$version-linux-x86_64/bin" >> "$GITHUB_PATH"
+      - run: d6 --version
+      - run: make test

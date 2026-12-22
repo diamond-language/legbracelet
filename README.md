@@ -1,0 +1,38 @@
+# legbracelet
+
+Terminal user interfaces for [d6](https://github.com/diamond-language/d6), ported from
+the design of [Charm](https://charm.sh)'s Go libraries. Each directory is a cut (a d6
+package) published to the [registry](https://cuts.rolld6.codes):
+
+| Cut | Ports | What it does |
+|---|---|---|
+| [terminal_paint](terminal_paint) | [Lip Gloss](https://github.com/charmbracelet/lipgloss) | Colors, borders, padding, layout, tables, lists and trees |
+| [terminal_widgets](terminal_widgets) | [Bubbles](https://github.com/charmbracelet/bubbles) | Text input and area, list, table, viewport, file picker, spinner, progress, timers |
+| [terminal_markdown](terminal_markdown) | [Glamour](https://github.com/charmbracelet/glamour) | Markdown drawn for the terminal, with highlighted code |
+
+They build on the [terminal](https://github.com/diamond-language/d6/tree/main/packages/terminal)
+cut from the d6 repository, which reads keys and the mouse and redraws the screen. Install
+one with facet, from a project that has a `Cutfile`:
+
+```sh
+facet add terminal_widgets
+facet install
+```
+
+Each cut's README describes it, and the [d6 docs site](https://rolld6.codes/docs/cuts/)
+has their API references.
+
+## Working on it
+
+`make test` runs every cut's tests with `d6` and `facet` from your `PATH` (or `DIAMOND_BIN` and
+`FACET_BIN`). Each `test.sh` packs the cuts into a scratch project with
+`tools/install_local_cuts.sh`, so tests load what would be published. CI runs them against the
+oldest d6 the cuts accept and the latest release.
+
+`registry/cuts.json` lists the versions to publish and `registry/inventory.json` is the
+reviewed inventory for them. Both are checked by the d6 repository's registry tools, which
+publish from here (see [AGENTS.md](AGENTS.md)).
+
+## License
+
+MIT. Each cut's LICENSE also carries the notice of the Charm library whose design it ports.
