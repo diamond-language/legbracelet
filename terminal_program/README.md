@@ -84,6 +84,8 @@ The widgets in terminal_widgets fit inside one: call their `update(key)` with
 | `DeviceAttributesMsg` | The answer to `request_device_attributes()` | `attributes`, `sixel?` |
 | `KeyboardEnhancementsMsg` | The answer to `request_keyboard_enhancements()` | `flags`, `disambiguated?`, `releases?` |
 | `ClipboardMsg` | The answer to `read_clipboard()` | `text`, `selection` (`"c"` or `"p"`) |
+| `CellSizeMsg` | The answer to `request_cell_size()` | `width`, `height` (pixels) |
+| `NotificationClickedMsg` | A Kitty notification sent with an `id` was clicked | `id` |
 
 `QuitMsg`, `InterruptMsg` and `SuspendMsg` go to the program, not to `update`, but the
 `"filter"` option sees them first. Anything else is delivered as it is: the result of
@@ -180,6 +182,47 @@ field_view("ada").cursor().x()   # => 9
 the view's top left, a shape (`:block`, `:underline` or `:bar`), whether it blinks, and a
 color (`"#rrggbb"`). The shape and color go back to the terminal's own when the program
 ends.
+
+## Images
+
+`TerminalProgram::Image` holds RGBA pixels: `Image.from_file(path)` and
+`Image.from_png(bytes)` read any PNG (every color type and bit depth, interlaced or not), and
+`Image.new(width, height, pixels)` takes the numbers directly. `show_image(image, x, y,
+columns, rows, id, protocol)` draws one over the view at a cell position and size, and
+draws it again whenever the lines under it change; `hide_image(id)` takes it off.
+
+The protocol is `:kitty` (the Kitty graphics protocol, also in Ghostty), `:iterm` (iTerm2
+and WezTerm), `:sixel` (foot, mlterm, tmux and others) or `:half_blocks`, characters that
+show two pixels each and work anywhere with colors. nil picks by the terminal's
+environment (`Image.protocol`); a `DeviceAttributesMsg` with `sixel?` is surer for Sixel,
+and `request_cell_size()` gives the cell size in pixels that Sixel images scale to.
+
+```ruby
+require_cut "terminal_program"
+
+dot = TerminalProgram::Image.new(1, 2, [255, 0, 0, 255, 0, 0, 255, 255])
+TerminalPaint.use_profile(:true_color)
+dot.half_blocks(1, 1)   # => ["\x1b[38;2;255;0;0;48;2;0;0;255m▀\x1b[0m"]
+```
+
+The encoders stand alone too: `kitty_transmit(id)` with `Image.kitty_place` and
+`Image.kitty_delete`, `iterm(columns, rows)`, `sixel(columns, rows, cell_width,
+cell_height)`, `half_blocks(columns, rows)` for lines to put in a view, `to_png()`,
+`resize(width, height)` and `rows_for(columns)` for a height that keeps the image's shape.
+
+## Notifications
+
+`notify(body, title, id, urgency, unfocused_only, protocol)` sends a desktop notification
+through the terminal: `:kitty` (OSC 99, with urgency `:low`, `:normal` or `:critical`,
+only-when-unfocused, and a `NotificationClickedMsg` with the `id` when it's clicked),
+`:osc777` (foot, Ghostty, WezTerm, rxvt) or `:osc9` (iTerm2, Windows Terminal and others).
+nil picks by the terminal (`notification_protocol`).
+
+```ruby
+require_cut "terminal_program"
+
+TerminalProgram.notification("Tests passed", "CI", nil, nil, false, :osc9)   # => "\x1b]9;CI: Tests passed\x07"
+```
 
 ## Programs
 

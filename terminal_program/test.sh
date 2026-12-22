@@ -10,4 +10,4 @@ project="$(mktemp -d)"
 trap 'rm -rf "$project"' EXIT
 "$root/tools/install_local_cuts.sh" "$project" >/dev/null
 cd "$project"
-"$d6" "$root/terminal_program/test/terminal_program_test.d6"
+FIXTURES="$root/terminal_program/test/fixtures" "$d6" "$root/terminal_program/test/terminal_program_test.d6"

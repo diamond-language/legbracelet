@@ -312,5 +312,111 @@ end
 out = TerminalProgram::Recorder.new()
 TerminalProgram::Program.new(Typing.new(), {"input": "q", "output": out, "signals": false, "paste": false}).run()
 check("views with cursors", true, out.text().include?("\r> hi\e[K\r\e[4C\e[1 q\e[?25h"))
+
+# Images (#18).
+fixtures = ENV["FIXTURES"]
+["gray1", "gray8", "gray_alpha", "palette", "rgb16", "rgba8", "rgba_adam7"].each() do |name|
+  decoded = TerminalProgram::Image.from_file("#{fixtures}/#{name}.png")
+  expected = File.read("#{fixtures}/#{name}.rgba").unpack("C*")
+  check("png #{name}", [7, 5, expected], [decoded.width(), decoded.height(), decoded.pixels()])
+end
+check("not a png", true, begin
+  TerminalProgram::Image.from_png("GIF89a")
+  false
+rescue problem: ArgumentError
+  true
+end)
+check("crc32", 3421780262, TerminalProgram::Image.crc32("123456789"))
+gradient = TerminalProgram::Image.new(4, 2, [0, 0, 0, 255, 85, 85, 85, 255, 170, 170, 170, 255, 255, 255, 255, 255,
+                                            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0])
+check("png round trip", gradient.pixels(), TerminalProgram::Image.from_png(gradient.to_png()).pixels())
+check("pixel", [0, 0, 255, 255], gradient.pixel(2, 1))
+check("pixel count checked", true, begin
+  TerminalProgram::Image.new(2, 2, [1, 2, 3])
+  false
+rescue problem: ArgumentError
+  true
+end)
+check("shrink averages", [42, 42, 42, 255], gradient.resize(2, 2).pixel(0, 0))
+check("shrink ignores transparent color", [0, 0, 255, 127], gradient.resize(2, 2).pixel(1, 1))
+check("grow repeats", [255, 0, 0, 255], gradient.resize(8, 4).pixel(1, 3))
+check("rows for", 1, gradient.rows_for(4))
+TerminalPaint.use_profile(:true_color)
+blocks = gradient.half_blocks(4, 1)
+check("half blocks", 1, blocks.length())
+check("half block colors", true, blocks[0].start_with?("\e[38;2;0;0;0;48;2;255;0;0m▀"))
+check("half block with a transparent bottom", true, blocks[0].include?("\e[38;2;255;255;255m▀"))
+TerminalPaint.use_profile(:none)
+kitty = gradient.kitty_transmit(7)
+check("kitty transmit", true, kitty.start_with?("\e_Ga=t,f=32,o=z,s=4,v=2,i=7,q=2,m=0;") && kitty.end_with?("\e\\"))
+check("kitty data", gradient.pixels(), Zlib.inflate(Base64.decode(kitty.slice(36, kitty.length() - 38)), 1000).unpack("C*"))
+def noise(count: Int) -> Array
+  state = 12345
+  (0...count).map() do
+    state = (state * 1103515245 + 12345) % 2147483648
+    state >> 16 & 255
+  end
+end
+big = TerminalProgram::Image.new(64, 64, noise(64 * 64 * 4))
+check("kitty chunks", true, big.kitty_transmit(1).include?("m=1;") && big.kitty_transmit(1).include?("\e_Gm=0;"))
+check("kitty place", "\e_Ga=p,i=7,p=1,c=4,r=2,C=1,q=2\e\\", TerminalProgram::Image.kitty_place(7, 4, 2))
+check("kitty delete", "\e_Ga=d,d=I,i=7,q=2\e\\", TerminalProgram::Image.kitty_delete(7))
+iterm = gradient.iterm(4, 2)
+check("iterm", true, iterm.start_with?("\e]1337;File=inline=1;size=") && iterm.include?(";width=4;height=2;preserveAspectRatio=0:"))
+check("iterm data is the png", gradient.to_png(), Base64.decode(iterm.slice(iterm.index(":") + 1, iterm.length() - iterm.index(":") - 2)))
+sixel = gradient.sixel(1, 1, 4, 6)
+check("sixel frame", true, sixel.start_with?("\eP0;1;0q\"1;1;4;6") && sixel.end_with?("\e\\"))
+check("sixel palette", true, sixel.include?("#0;2;0;0;0") && sixel.include?("#180;2;100;0;0"))
+check("sixel runs", "!5~?", TerminalProgram::Image.sixel_runs([63, 63, 63, 63, 63, 0]))
+check("cube", [0, 215, 180], [TerminalProgram::Image.cube(0, 0, 0), TerminalProgram::Image.cube(255, 255, 255), TerminalProgram::Image.cube(255, 0, 0)])
+check("cell size answer", [[9, 18]], TerminalProgram::Replies.new().feed("\e[6;18;9t").map() do |a| [a.width(), a.height()] end)
+
+# Images over the view.
+out = TerminalProgram::Recorder.new()
+renderer = TerminalProgram::Renderer.new(out)
+renderer.show_image(3, gradient, 2, 0, 4, 1, :half_blocks)
+renderer.draw("title\nbody", 80, 24)
+check("half blocks drawn over the view", true, out.text().include?("\e7\e[1A\r\e[2C") && out.text().end_with?("\e8"))
+size_before = out.text().length()
+renderer.draw("title\nbody changed", 80, 24)
+check("not drawn again for other rows", false, out.text().slice(size_before, out.text().length() - size_before).include?("\e7"))
+renderer.draw("title changed\nbody changed", 80, 24)
+check("drawn again when its rows change", true, out.text().slice(size_before, out.text().length() - size_before).include?("\e7"))
+out = TerminalProgram::Recorder.new()
+renderer = TerminalProgram::Renderer.new(out)
+renderer.show_image(5, gradient, 0, 0, 4, 2, :kitty)
+check("kitty sends on show", true, out.text().start_with?("\e_Ga=t,"))
+renderer.alt_screen(true)
+renderer.draw("a\nb\nc", 80, 24)
+check("kitty placed on the alternate screen", true, out.text().include?("\e7\e[1;1H\e_Ga=p,i=5,p=1,c=4,r=2,C=1,q=2\e\\\e8"))
+renderer.hide_image(5)
+check("kitty deleted", true, out.text().end_with?("\e_Ga=d,d=I,i=5,q=2\e\\"))
+class Pictured
+  def initialize(image)
+    @image = image
+  end
+
+  def init() = TerminalProgram.show_image(@image, 0, 0, 4, 1, 9, :iterm)
+  def update(msg) = msg.is_a?(TerminalProgram::KeyMsg) ? TerminalProgram.quit() : nil
+  def view() = "picture"
+end
+out = TerminalProgram::Recorder.new()
+TerminalProgram::Program.new(Pictured.new(gradient), {"input": "q", "output": out, "signals": false, "paste": false}).run()
+check("images through the program", true, out.text().include?("\e7\r\e]1337;File=inline=1;"))
+
+# Notifications.
+check("osc9", "\e]9;CI: Build passed\a", TerminalProgram.notification("Build passed", "CI", nil, nil, false, :osc9))
+check("osc9 strips controls", "\e]9;a b\a", TerminalProgram.notification("a\ab", nil, nil, nil, false, :osc9))
+check("osc777", "\e]777;notify;C I;done\a", TerminalProgram.notification("done", "C;I", nil, nil, false, :osc777))
+kitty_note = TerminalProgram.notification("done", "CI", "build-1", :critical, true, :kitty)
+check("kitty notification", "\e]99;i=build-1:u=2:o=unfocused:a=focus,report:d=0:e=1:p=title;#{Base64.encode("CI")}\e\\" +
+  "\e]99;i=build-1:u=2:o=unfocused:a=focus,report:d=1:e=1:p=body;#{Base64.encode("done")}\e\\", kitty_note)
+check("notify command", :raw, TerminalProgram.notify("hi", nil, nil, nil, false, :osc9).kind())
+check("bad protocol", true, begin
+  TerminalProgram.notification("x", nil, nil, nil, false, :smoke)
+  false
+rescue problem: ArgumentError
+  true
+end)
 puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
 exit(1) if STATS["failures"] > 0
