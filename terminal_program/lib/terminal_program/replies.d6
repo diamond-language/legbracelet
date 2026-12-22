@@ -1,0 +1,386 @@
+module TerminalProgram
+  ## The terminal's background color, as `"#rrggbb"`, for
+  ## `TerminalProgram.request_background_color()`.
+  struct BackgroundColorMsg(color: String)
+    ## Whether the color is dark, so light text reads on it.
+    def dark?() -> Bool = TerminalPaint.dark?(@color)
+  end
+
+  ## The terminal's text color, for `request_foreground_color()`.
+  struct ForegroundColorMsg(color: String)
+    def dark?() -> Bool = TerminalPaint.dark?(@color)
+  end
+
+  ## The cursor's color, for `request_cursor_color()`.
+  struct CursorColorMsg(color: String)
+  end
+
+  ## Where the cursor is, column `x` and row `y` from 0 at the screen's top left, for
+  ## `request_cursor_position()`.
+  struct CursorPositionMsg(x: Int, y: Int)
+  end
+
+  ## The terminal's name and version, such as `"kitty(0.39.1)"`, for
+  ## `request_terminal_version()`.
+  struct TerminalVersionMsg(name: String)
+  end
+
+  ## The clipboard's text, for `read_clipboard()`: `selection` is `"c"` for the clipboard
+  ## and `"p"` for the primary selection.
+  struct ClipboardMsg(text: String, selection: String)
+  end
+
+  ## The Kitty keyboard protocol flags in force, for `request_keyboard_enhancements()`: 0
+  ## when the terminal supports the protocol with none on. Terminals without it don't
+  ## answer.
+  struct KeyboardEnhancementsMsg(flags: Int)
+    ## Whether keys are told apart (Ctrl-I from Tab, Escape from Alt).
+    def disambiguated?() -> Bool = (@flags & 1) != 0
+
+    ## Whether key releases are reported.
+    def releases?() -> Bool = (@flags & 2) != 0
+  end
+
+  ## The terminal's primary device attributes, for `request_device_attributes()`: the
+  ## numbers after the `?` of its answer. 4 among them means it draws Sixel images.
+  struct DeviceAttributesMsg(attributes: Array)
+    def sixel?() -> Bool = @attributes.include?(4)
+  end
+
+  ## A desktop notification sent with `notify` and an `id` was clicked, in terminals that
+  ## report it (Kitty).
+  struct NotificationClickedMsg(id: String)
+  end
+
+  ## Asks for the background color; a `BackgroundColorMsg` answers.
+  def self.request_background_color() -> TerminalProgram::Cmd = TerminalProgram.raw("\e]11;?\a")
+
+  ## Asks for the text color; a `ForegroundColorMsg` answers.
+  def self.request_foreground_color() -> TerminalProgram::Cmd = TerminalProgram.raw("\e]10;?\a")
+
+  ## Asks for the cursor color; a `CursorColorMsg` answers.
+  def self.request_cursor_color() -> TerminalProgram::Cmd = TerminalProgram.raw("\e]12;?\a")
+
+  ## Asks where the cursor is; a `CursorPositionMsg` answers.
+  def self.request_cursor_position() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:position)
+
+  ## Asks the terminal's name and version; a `TerminalVersionMsg` answers.
+  def self.request_terminal_version() -> TerminalProgram::Cmd = TerminalProgram.raw("\e[>0q")
+
+  ## Asks the primary device attributes; a `DeviceAttributesMsg` answers.
+  def self.request_device_attributes() -> TerminalProgram::Cmd = TerminalProgram.raw("\e[c")
+
+  ## Asks which Kitty keyboard flags are on; a `KeyboardEnhancementsMsg` answers.
+  def self.request_keyboard_enhancements() -> TerminalProgram::Cmd = TerminalProgram.raw("\e[?u")
+
+  ## Puts `text` on the clipboard (or the primary selection) over OSC 52, which reaches the
+  ## local clipboard even over SSH, where the terminal allows it.
+  def self.set_clipboard(text: String, primary: Bool = false) -> TerminalProgram::Cmd
+    TerminalProgram.raw("\e]52;#{primary ? "p" : "c"};#{Base64.encode(text)}\a")
+  end
+
+  ## Asks for the clipboard's (or primary selection's) text; a `ClipboardMsg` answers, where
+  ## the terminal allows reading it.
+  def self.read_clipboard(primary: Bool = false) -> TerminalProgram::Cmd
+    TerminalProgram.raw("\e]52;#{primary ? "p" : "c"};?\a")
+  end
+
+  ## Turns on Kitty keyboard protocol flags, replacing the ones before: `:disambiguate` (1)
+  ## tells apart keys legacy terminals send alike, `:releases` (1 + 2) adds
+  ## `KeyReleaseMsg`s, `:all` (1 + 2 + 4 + 8) also reports every key as an escape code with
+  ## its base-layout key, and an Int gives the flags themselves. nil or 0 turns them off.
+  def self.keyboard(flags) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:keyboard, [TerminalProgram.keyboard_flags(flags)])
+
+  def self.keyboard_flags(flags) -> Int
+    case flags
+    when nil, false then 0
+    when :disambiguate then 1
+    when :releases then 3
+    when :all then 15
+    else
+      raise ArgumentError.new("keyboard is nil, :disambiguate, :releases, :all or an Int") unless flags.is_a?(Int)
+      flags
+    end
+  end
+
+  ## Pulls the terminal's answers out of what it sends, before the keys are decoded:
+  ## colors, the cursor position, the version, the clipboard, device attributes, keyboard
+  ## flags, notification clicks, and Kitty keyboard events. The program keeps one; use it
+  ## alone with a `Terminal::Keys` for the plain keys it hands back.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_program"
+  ##
+  ## replies = TerminalProgram::Replies.new()
+  ## items = replies.feed("a\e]11;rgb:0000/0000/0000\ab")
+  ## items[0]           # => "a"
+  ## items[1].color()   # => "#000000"
+  ## items[2]           # => "b"
+  ## ```
+  class Replies
+    # Kitty's codes for keys that aren't characters.
+    KITTY_KEYS = {9 => "tab", 13 => "enter", 27 => "escape", 127 => "backspace", 32 => " ",
+                  57358 => "caps-lock", 57359 => "scroll-lock", 57360 => "num-lock", 57361 => "print-screen",
+                  57362 => "pause", 57363 => "menu", 57409 => "kp-decimal", 57410 => "kp-divide",
+                  57411 => "kp-multiply", 57412 => "kp-subtract", 57413 => "kp-add", 57414 => "kp-enter",
+                  57415 => "kp-equal", 57416 => "kp-separator", 57417 => "kp-left", 57418 => "kp-right",
+                  57419 => "kp-up", 57420 => "kp-down", 57421 => "kp-page-up", 57422 => "kp-page-down",
+                  57423 => "kp-home", 57424 => "kp-end", 57425 => "kp-insert", 57426 => "kp-delete",
+                  57427 => "kp-begin", 57428 => "media-play", 57429 => "media-pause", 57430 => "media-play-pause",
+                  57431 => "media-reverse", 57432 => "media-stop", 57433 => "media-fast-forward",
+                  57434 => "media-rewind", 57435 => "media-track-next", 57436 => "media-track-previous",
+                  57437 => "media-record", 57438 => "lower-volume", 57439 => "raise-volume", 57440 => "mute-volume",
+                  57441 => "left-shift", 57442 => "left-ctrl", 57443 => "left-alt", 57444 => "left-super",
+                  57445 => "left-hyper", 57446 => "left-meta", 57447 => "right-shift", 57448 => "right-ctrl",
+                  57449 => "right-alt", 57450 => "right-super", 57451 => "right-hyper", 57452 => "right-meta",
+                  57453 => "iso-level3-shift", 57454 => "iso-level5-shift"}
+
+    # Legacy final bytes and ESC [ N ~ numbers, as Kitty sends them with an event type.
+    FINALS = {"A" => "up", "B" => "down", "C" => "right", "D" => "left", "H" => "home", "F" => "end",
+              "E" => "kp-begin", "P" => "f1", "Q" => "f2", "S" => "f4"}
+    TILDES = {"2" => "insert", "3" => "delete", "5" => "page-up", "6" => "page-down", "7" => "home",
+              "8" => "end", "11" => "f1", "12" => "f2", "13" => "f3", "14" => "f4", "15" => "f5", "17" => "f6",
+              "18" => "f7", "19" => "f8", "20" => "f9", "21" => "f10", "23" => "f11", "24" => "f12",
+              "29" => "menu"}
+
+    def initialize()
+      @buffer = ""
+      @positions = 0
+      @in_paste = false
+      @since = 0.0
+    end
+
+    ## Expects one more cursor position answer. Only then is ESC [ row ; column R read as
+    ## one, since Shift-F3 sends the same bytes on some terminals.
+    def expect_position() = @positions += 1
+
+    ## Whether an answer is cut off, waiting for the rest.
+    def pending?() -> Bool = @buffer != ""
+
+    ## When the cut-off answer started arriving, from `Time.monotonic`.
+    def since() -> Float = @since
+
+    ## What's held back, as plain text, when the rest never came.
+    def flush() -> Array
+      held = @buffer
+      @buffer = ""
+      held == "" ? [] : [held]
+    end
+
+    ## The items in `bytes`, in order: Strings for the plain keys, messages for answers.
+    def feed(bytes: String) -> Array
+      text = @buffer + bytes
+      @buffer = ""
+      out = []
+      start = 0
+      index = 0
+      size = text.bytesize()
+      while index < size
+        if @in_paste
+          close = TerminalProgram::Replies.find(text, "\e[201~", index)
+          if close == nil
+            index = size
+          else
+            index = close + 6
+            @in_paste = false
+          end
+          next
+        end
+        if text.getbyte(index) != 27 || index + 1 >= size
+          index += 1
+          next
+        end
+        kind = text.byteslice(index + 1, 1)
+        taken = 0
+        found = nil
+        if kind == "]" || kind == "P" || kind == "_"
+          finish = TerminalProgram::Replies.terminator(text, index + 2)
+          if finish == nil
+            self.hold(text, index)
+            size = index
+            break
+          end
+          body = text.byteslice(index + 2, finish[0] - index - 2)
+          found = self.string_reply(kind, body)
+          taken = finish[1] - index
+          # An unknown string answer is dropped, not typed.
+          found = [] if found == nil
+        elsif kind == "["
+          stop = index + 2
+          stop += 1 while stop < size && (text.getbyte(stop) < 64 || text.getbyte(stop) > 126)
+          if stop >= size
+            self.hold(text, index)
+            size = index
+            break
+          end
+          parameters = text.byteslice(index + 2, stop - index - 2)
+          final = text.byteslice(stop, 1)
+          if final == "~" && parameters == "200"
+            @in_paste = true
+            index = stop + 1
+            next
+          end
+          found = self.control_reply(parameters, final)
+          taken = stop + 1 - index
+        end
+        if found == nil
+          index += 1
+          next
+        end
+        out.push(text.byteslice(start, index - start)) if index > start
+        found.each() do |item| out.push(item) end
+        index += taken
+        start = index
+      end
+      out.push(text.byteslice(start, size - start)) if size > start
+      out
+    end
+
+    def hold(text: String, index: Int)
+      @since = Time.monotonic() if @buffer == ""
+      @buffer = text.byteslice(index, text.bytesize() - index)
+    end
+
+    # Where `needle` starts in `text` at or after byte `from`, or nil.
+    def self.find(text: String, needle: String, from: Int)
+      last = text.bytesize() - needle.bytesize()
+      position = from
+      while position <= last
+        return position if text.byteslice(position, needle.bytesize()) == needle
+        position += 1
+      end
+      nil
+    end
+
+    # The end of a string sequence from `from`: [where its terminator starts, where it
+    # ends], for BEL or ESC \, or nil while it hasn't arrived.
+    def self.terminator(text: String, from: Int)
+      position = from
+      while position < text.bytesize()
+        byte = text.getbyte(position)
+        return [position, position + 1] if byte == 7
+        if byte == 27
+          return nil if position + 1 >= text.bytesize()
+          return [position, position + 2] if text.byteslice(position + 1, 1) == "\\"
+        end
+        position += 1
+      end
+      nil
+    end
+
+    # Messages for an OSC (`]`), DCS (`P`) or APC (`_`) answer, or nil for one this doesn't
+    # know.
+    def string_reply(kind: String, body: String)
+      if kind == "]"
+        number, rest = TerminalProgram::Replies.split_once(body, ";")
+        if number == "10" || number == "11" || number == "12"
+          color = TerminalPaint.parse_background_reply(rest)
+          return nil if color == nil
+          return [TerminalProgram::ForegroundColorMsg.new(color.hex())] if number == "10"
+          return [TerminalProgram::BackgroundColorMsg.new(color.hex())] if number == "11"
+          return [TerminalProgram::CursorColorMsg.new(color.hex())]
+        end
+        if number == "52"
+          selection, data = TerminalProgram::Replies.split_once(rest, ";")
+          return [TerminalProgram::ClipboardMsg.new(Base64.decode(data), selection == "" ? "c" : selection[0])]
+        end
+        if number == "99"
+          options, _payload = TerminalProgram::Replies.split_once(rest, ";")
+          id = nil
+          options.split(":").each() do |option|
+            id = option.slice(2, option.length() - 2) if option.start_with?("i=")
+          end
+          return id == nil ? nil : [TerminalProgram::NotificationClickedMsg.new(id)]
+        end
+        return nil
+      end
+      return [TerminalProgram::TerminalVersionMsg.new(body.slice(2, body.length() - 2))] if kind == "P" && body.start_with?(">|")
+      nil
+    end
+
+    # `text` split at the first `separator`: [before, after], after "" when there's none.
+    def self.split_once(text: String, separator: String) -> Array
+      at = text.index(separator)
+      return [text, ""] if at == nil
+      [text.slice(0, at), text.slice(at + separator.length(), text.length() - at - separator.length())]
+    end
+
+    # Messages for a CSI answer or Kitty key, or nil for keys `Terminal::Keys` decodes.
+    def control_reply(parameters: String, final: String)
+      if final == "R" && @positions > 0 && parameters.match?(Regexp.new("^[0-9]+;[0-9]+$"))
+        @positions -= 1
+        row, column = parameters.split(";").map() do |part| part.to_i() - 1 end
+        return [TerminalProgram::CursorPositionMsg.new(column, row)]
+      end
+      if final == "u" && parameters.start_with?("?")
+        return [TerminalProgram::KeyboardEnhancementsMsg.new(parameters.slice(1, parameters.length() - 1).to_i())]
+      end
+      if final == "c" && parameters.start_with?("?")
+        numbers = parameters.slice(1, parameters.length() - 1).split(";").map() do |part| part.to_i() end
+        return [TerminalProgram::DeviceAttributesMsg.new(numbers)]
+      end
+      return self.kitty_key(parameters) if final == "u" && parameters.match?(Regexp.new("^[0-9]"))
+      if parameters.include?(":") && (FINALS.key?(final) || final == "~")
+        fields = parameters.split(";")
+        name = final == "~" ? TILDES[fields[0]] : FINALS[final]
+        return nil if name == nil
+        modifier, event = TerminalProgram::Replies.modifier_field(TerminalProgram.at(fields, 1) || "1")
+        return [TerminalProgram::Replies.key_message(TerminalProgram::Replies.prefix(modifier) + name, event)]
+      end
+      nil
+    end
+
+    # The modifier bits and event type (1 press, 2 repeat, 3 release) from "mods:event".
+    def self.modifier_field(field: String) -> Array
+      parts = field.split(":")
+      first = TerminalProgram.at(parts, 0)
+      modifier = first == nil || first == "" ? 0 : first.to_i() - 1
+      event = parts.length() > 1 ? parts[1].to_i() : 1
+      [modifier, event]
+    end
+
+    # The names in front of a key for Kitty's modifier bits, Caps Lock and Num Lock aside.
+    def self.prefix(bits: Int) -> String
+      out = ""
+      out = out + "ctrl-" if (bits & 4) != 0
+      out = out + "alt-" if (bits & 2) != 0
+      out = out + "shift-" if (bits & 1) != 0
+      out = out + "super-" if (bits & 8) != 0
+      out = out + "hyper-" if (bits & 16) != 0
+      out = out + "meta-" if (bits & 32) != 0
+      out
+    end
+
+    def self.key_message(name: String, event: Int)
+      event == 3 ? TerminalProgram::KeyReleaseMsg.new(name) : TerminalProgram::KeyMsg.new(name)
+    end
+
+    # A Kitty key, ESC [ code[:shifted[:base]] ; mods[:event] [; text] u, named as
+    # `Terminal::Keys` would: a character with Shift alone is the shifted character.
+    def kitty_key(parameters: String) -> Array
+      fields = parameters.split(";")
+      codes = fields[0].split(":")
+      code = codes[0].to_i()
+      modifier, event = TerminalProgram::Replies.modifier_field(TerminalProgram.at(fields, 1) || "1")
+      name = KITTY_KEYS[code]
+      if code >= 57441 && code <= 57452
+        # A modifier key reports its own modifier as held; leave that out of the name.
+        own = {0 => 1, 1 => 4, 2 => 2, 3 => 8, 4 => 16, 5 => 32}[(code - 57441) % 6]
+        modifier = modifier ^ own if (modifier & own) != 0
+      end
+      if name == nil && code >= 57376 && code <= 57398
+        name = "f#{code - 57376 + 13}"
+      elsif name == nil && code >= 57399 && code <= 57408
+        name = "kp-#{code - 57399}"
+      end
+      if name == nil
+        shifted = codes.length() > 1 && codes[1] != "" ? codes[1].to_i().chr() : code.chr().upcase()
+        if (modifier & 63) == 1
+          return [TerminalProgram::Replies.key_message(shifted, event)]
+        end
+        name = code.chr()
+      end
+      [TerminalProgram::Replies.key_message(TerminalProgram::Replies.prefix(modifier) + name, event)]
+    end
+  end
+end
