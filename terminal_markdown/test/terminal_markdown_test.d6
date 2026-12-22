@@ -18,7 +18,7 @@ end
 TerminalPaint.use_profile(:none)
 PLAIN = TerminalMarkdown::Theme.plain().set("margin", 0)
 
-def md(source: String, width: Int = 40) -> String = TerminalMarkdown.render(source, width, PLAIN)
+def md(source: String, width: Int = 40, options: Hash = {}) -> String = TerminalMarkdown.render(source, width, PLAIN, options)
 
 # Parsing.
 blocks = TerminalMarkdown::Parser.new().parse("# Hi\n\ntext\n\n---\n\n<div>x</div>")
@@ -87,7 +87,8 @@ check("rule fills the width", "─────", md("***", 5))
 table = "| Name | n |\n|:--|--:|\n| paint | 1 |\n| widgets | 22 |"
 check("table", "┌─────────┬────┐\n│ Name    │  n │\n├─────────┼────┤\n│ paint   │  1 │\n│ widgets │ 22 │\n└─────────┴────┘", md(table))
 check("centered column", "│  ab  │", TerminalPaint.lines(md("| ab |\n|:-:|\n| abcd |"))[1])
-check("narrow table cuts the widest column", "│ widge… │ 22 │", TerminalPaint.lines(md(table, 15))[4])
+check("narrow table cuts the widest column", "│ widge… │ 22 │", TerminalPaint.lines(md(table, 15, {"table_wrap": false}))[4])
+check("narrow table wraps by default", ["│ widget │ 22 │", "│ s      │    │"], TerminalPaint.lines(md(table, 15)).slice(4, 2))
 check("escaped pipe", "│ a|b │", TerminalPaint.lines(md("| a\\|b |\n|---|"))[1])
 check("missing cells are empty", "│ x │   │", TerminalPaint.lines(md("| a | b |\n|---|---|\n| x |"))[3])
 
@@ -132,7 +133,7 @@ check("no footnotes, no rule", false, md("plain [^x]").include?("──"))
 
 # Syntax highlighting.
 check("languages", ["d6", "d6", "python", "javascript", "c", "shell", nil], ["d6", "Ruby", "py", "ts", "c++", "bash", "brainfuck"].map() do |name| TerminalMarkdown::Highlight.language(name) end)
-def kinds(name, code) = TerminalMarkdown::Highlight.tokens(name, code).reject() do |t| t[1] == nil end
+def kinds(name, code) = TerminalMarkdown::Highlight.tokens(name, code).reject() do |t| t[1] == nil || t[1] == "syntax_operator" || t[1] == "syntax_punctuation" end
 check("d6 tokens", [["def", "syntax_keyword"], ["\"hi\"", "syntax_string"], ["nil", "syntax_constant"], ["# done", "syntax_comment"]],
   kinds("d6", "def f = \"hi\" || nil # done"))
 check("d6 predicates are words", [["defined?", "syntax_keyword"]], kinds("d6", "defined?(x)"))
@@ -149,5 +150,80 @@ check("keywords colored", true, colored.include?("\e[38;5;141m") && colored.incl
 spanning = TerminalMarkdown.render("```go\n/* a\nb */\n```", 40, TerminalMarkdown::Theme.dark().set("margin", 0))
 check("each line of a long comment styled", 2, TerminalPaint.lines(spanning).select() do |line| line.include?("\e[") end.length())
 TerminalPaint.use_profile(:none)
+
+# More languages and token kinds (#12).
+check("new languages", ["java", "kotlin", "swift", "csharp", "php", "lua", "haskell", "elixir", "zig", "nim", "toml", "ini",
+  "dockerfile", "makefile", "diff", "html", "css", "markdown"], ["java", "kt", "swift", "c#", "php", "lua", "hs", "ex", "zig",
+  "nim", "toml", "ini", "Dockerfile", "make", "patch", "xml", "css", "md"].map() do |name| TerminalMarkdown::Highlight.language(name) end)
+check("functions and types", [["String", "syntax_type"], ["greet", "syntax_function"]], kinds("java", "String greet()"))
+check("operators and punctuation", [["x", nil], ["=", "syntax_operator"], ["1", "syntax_number"], [";", "syntax_punctuation"]],
+  TerminalMarkdown::Highlight.tokens("c", "x=1;"))
+check("diff lines", [["-old", "syntax_deleted"], ["+new", "syntax_inserted"]], kinds("diff", "-old\n+new\n same"))
+check("toml sections and keys", [["[server]", "syntax_type"], ["port", "syntax_function"], ["8080", "syntax_number"]],
+  kinds("toml", "[server]\nport = 8080"))
+check("markup tags", [["<a", "syntax_keyword"], ["href", "syntax_function"], ["\"x\"", "syntax_string"], [">", "syntax_keyword"]],
+  kinds("html", "<a href=\"x\">"))
+check("css", [[".btn", "syntax_type"], ["color", "syntax_function"], ["#fff", "syntax_number"]], kinds("css", ".btn { color: #fff; }"))
+check("makefile", [["build", "syntax_function"], ["$(CC)", "syntax_constant"]], kinds("makefile", "build: a.o\n\t$(CC) a.o"))
+check("markdown headings", [["# Title", "syntax_keyword"]], kinds("markdown", "# Title\ntext"))
+check("dockerfile folds case", [["FROM", "syntax_keyword"], ["RUN", "syntax_keyword"]], kinds("dockerfile", "FROM x\nRUN y"))
+
+# Built-in themes and JSON styles (#13).
+check("theme names", true, TerminalMarkdown::Theme::NAMES.all?() do |name| TerminalMarkdown::Theme.named(name) != nil end)
+check("tokyo-night spelling", true, TerminalMarkdown::Theme.named("tokyo-night") != nil)
+check("unknown theme", nil, TerminalMarkdown::Theme.named("nope"))
+check("ascii theme", "  * [x] done\n  * [ ] open", TerminalMarkdown.render("* [x] done\n* [ ] open", 40, TerminalMarkdown::Theme.ascii()))
+check("ascii table", "+---+\n| a |\n+---+\n| b |\n+---+", TerminalMarkdown.render("| a |\n|---|\n| b |", 40, TerminalMarkdown::Theme.ascii().set("margin", 0)))
+json = "{\"document\": {\"margin\": 1}, \"h2\": {\"prefix\": \"\"}, \"item\": {\"block_prefix\": \"- \"}, \"hr\": {\"format\": \"\\n===\\n\"}, " +
+  "\"block_quote\": {\"indent_token\": \"> \"}, \"task\": {\"ticked\": \"(x) \"}, \"code_block\": {\"margin\": 4, \"chroma\": {\"keyword\": {\"color\": \"#ff0000\"}}}}"
+styled = TerminalMarkdown::Theme.from_json(json)
+check("json margin", 1, styled.get("margin"))
+check("json bullet", " - a", TerminalMarkdown.render("* a", 20, styled))
+check("json heading prefix", false, styled.get("heading_prefix"))
+check("json rule", "=", styled.get("rule_char"))
+check("json quote bar", "> ", styled.get("quote_bar"))
+check("json task", "(x) ", styled.get("task_done"))
+check("json code indent", 4, styled.get("code_indent"))
+TerminalPaint.use_profile(:true_color)
+check("json chroma", "\e[38;2;255;0;0mdef\e[0m", styled.get("syntax_keyword").render("def"))
+check("json element", "\e[1;3;38;5;212mx\e[0m", TerminalMarkdown::Theme.element_style({"color": "212", "bold": true, "italic": true}).render("x"))
+TerminalPaint.use_profile(:none)
+style_file = Dir.mktmpdir() + "/style.json"
+File.write(style_file, json)
+check("from_file", 1, TerminalMarkdown::Theme.from_file(style_file).get("margin"))
+check("env fallback", "•", TerminalMarkdown::Theme.from_env().get("bullet"))
+ENV["TERMINAL_MARKDOWN_STYLE"] = "ascii"
+check("env names a theme", "*", TerminalMarkdown::Theme.from_env().get("bullet"))
+ENV["TERMINAL_MARKDOWN_STYLE"] = style_file
+check("env names a file", 1, TerminalMarkdown::Theme.from_env().get("margin"))
+ENV["TERMINAL_MARKDOWN_STYLE"] = "/no/such/style.json"
+check("env names nothing", true, begin
+  TerminalMarkdown::Theme.from_env()
+  false
+rescue problem: ArgumentError
+  true
+end)
+ENV.delete("TERMINAL_MARKDOWN_STYLE")
+Dir.delete_tree(File.dirname(style_file))
+
+# Emoji, newlines, base URLs and hyperlinks (#14).
+check("emoji", "Ship it 🚀 🎉", md("Ship it :rocket: :tada:", 40, {"emoji": true}).strip())
+check("emoji off", ":tada:", md(":tada:").strip())
+check("unknown shortcode", ":nope:", md(":nope:", 40, {"emoji": true}).strip())
+check("preserved newlines", "one\ntwo", md("one\ntwo", 40, {"preserve_newlines": true}))
+check("newlines joined", "one two", md("one\ntwo"))
+check("base url", "api https://x.dev/docs/api.md", md("[api](api.md)", 60, {"base_url": "https://x.dev/docs/guide.md"}))
+check("resolve", ["https://x.dev/docs/api.md", "https://x.dev/logo.png", "https://y.dev/a", "#top", "https://cdn.dev/x.js"],
+  [TerminalMarkdown.resolve_url("https://x.dev/docs/guide.md", "api.md"), TerminalMarkdown.resolve_url("https://x.dev/docs/", "/logo.png"),
+   TerminalMarkdown.resolve_url("https://x.dev/", "https://y.dev/a"), TerminalMarkdown.resolve_url("https://x.dev/", "#top"),
+   TerminalMarkdown.resolve_url("https://x.dev/", "//cdn.dev/x.js")])
+check("hyperlinks", "\e]8;;https://x.dev\e\\site\e]8;;\e\\", md("[site](https://x.dev)", 40, {"hyperlinks": true}))
+check("hyperlinks off under no colors", "site https://x.dev", md("[site](https://x.dev)"))
+check("autolink hyperlink", "see \e]8;;https://x.dev\e\\https://x.dev\e]8;;\e\\", md("see <https://x.dev>", 40, {"hyperlinks": true}))
+
+# Table wrapping and links (#15).
+linked = "| site |\n|---|\n| [d6](https://rolld6.codes) |"
+check("table links listed below", ["│ d6[1] │", "", "[1] https://rolld6.codes"], [3, 5, 6].map() do |row| TerminalPaint.lines(md(linked, 40))[row] end)
+check("inline table links", "│ d6 https://rolld6.codes │", TerminalPaint.lines(md(linked, 60, {"inline_table_links": true}))[3].strip())
 puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
 exit(STATS["failures"] == 0 ? 0 : 1)

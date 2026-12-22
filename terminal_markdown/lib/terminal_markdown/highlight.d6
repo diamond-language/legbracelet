@@ -1,59 +1,130 @@
 module TerminalMarkdown
-  ## Colors code blocks by token: keywords, strings, comments, numbers and constants, each
-  ## with the theme's `syntax_keyword`, `syntax_string`, `syntax_comment`, `syntax_number`
-  ## and `syntax_constant` style. It knows d6 and Ruby, Python, JavaScript and TypeScript,
-  ## Go, C and C++, Rust, shell, SQL, JSON and YAML, by the fence's language name. Other
-  ## code is drawn in the `code_block` style alone.
+  ## Colors code blocks by token, each kind with its theme style: `syntax_keyword`,
+  ## `syntax_string`, `syntax_comment`, `syntax_number`, `syntax_constant`,
+  ## `syntax_function` (a name called), `syntax_type` (a type or class name),
+  ## `syntax_operator`, `syntax_punctuation`, and for diffs `syntax_inserted` and
+  ## `syntax_deleted`. It knows the languages in `LANGUAGES` by the fence's name (see
+  ## `language`); other code is drawn in the `code_block` style alone.
   ##
   ## ```ruby
   ## require_cut "terminal_markdown"
   ##
   ## TerminalMarkdown::Highlight.language("py")   # => "python"
   ## tokens = TerminalMarkdown::Highlight.tokens("d6", "puts(1) # hi")
-  ## tokens   # => [["puts(", nil], ["1", "syntax_number"], [") ", nil], ["# hi", "syntax_comment"]]
+  ## tokens   # => [["puts", "syntax_function"], ["(", "syntax_punctuation"], ["1", "syntax_number"], [")", "syntax_punctuation"], [" ", nil], ["# hi", "syntax_comment"]]
   ## ```
   module Highlight
     RUBY = "def end if elsif else unless while until for in do return class module struct require " +
            "require_cut yield begin rescue ensure raise case when then and or not self super loop " +
            "next break alias undef defined? sealed abstract private protected public"
+    C_TYPES = "int char void long short float double unsigned signed bool size_t"
+    JAVA = "abstract assert break case catch class continue default do else enum extends final finally for if " +
+           "implements import instanceof interface native new package private protected public return static " +
+           "super switch synchronized this throw throws transient try volatile while var record yield"
     LANGUAGES = {
-      "d6": {"keywords": RUBY, "constants": "true false nil", "line": ["#"], "block": [], "quotes": ["\"", "'"]},
+      "d6": {"keywords": RUBY, "constants": "true false nil", "line": ["#"], "quotes": ["\"", "'"], "capitals": true},
       "python": {"keywords": "def class if elif else for while in return import from as with try except finally " +
                              "raise lambda pass break continue yield and or not is global nonlocal async await del assert",
-                 "constants": "True False None", "line": ["#"], "block": [], "quotes": ["\"\"\"", "'''", "\"", "'"]},
+                 "constants": "True False None", "line": ["#"], "quotes": ["\"\"\"", "'''", "\"", "'"], "capitals": true},
       "javascript": {"keywords": "function const let var if else for while do return class new import export from " +
                                  "default async await try catch finally throw switch case break continue typeof " +
                                  "instanceof in of this extends yield interface type enum implements static get set",
-                     "constants": "true false null undefined NaN", "line": ["//"], "block": [["/*", "*/"]],
-                     "quotes": ["`", "\"", "'"]},
+                     "constants": "true false null undefined NaN", "types": "string number boolean any unknown never void object",
+                     "line": ["//"], "block": [["/*", "*/"]], "quotes": ["`", "\"", "'"], "capitals": true},
       "go": {"keywords": "func package import var const type struct interface map chan if else for range return go " +
                          "defer select switch case default break continue fallthrough goto",
-             "constants": "true false nil iota", "line": ["//"], "block": [["/*", "*/"]], "quotes": ["`", "\"", "'"]},
-      "c": {"keywords": "int char void long short float double unsigned signed struct union enum typedef static const " +
-                        "extern return if else for while do switch case default break continue goto sizeof inline " +
-                        "volatile bool auto class public private protected template typename namespace using new " +
-                        "delete virtual override include define ifdef ifndef endif pragma",
-            "constants": "true false NULL nullptr", "line": ["//"], "block": [["/*", "*/"]], "quotes": ["\"", "'"]},
+             "constants": "true false nil iota", "types": "int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 " +
+             "float32 float64 string bool byte rune error any", "line": ["//"], "block": [["/*", "*/"]],
+             "quotes": ["`", "\"", "'"], "capitals": true},
+      "c": {"keywords": "struct union enum typedef static const extern return if else for while do switch case default " +
+                        "break continue goto sizeof inline volatile auto class public private protected template " +
+                        "typename namespace using new delete virtual override include define ifdef ifndef endif pragma",
+            "constants": "true false NULL nullptr", "types": C_TYPES, "line": ["//"], "block": [["/*", "*/"]],
+            "quotes": ["\"", "'"]},
       "rust": {"keywords": "fn let mut pub struct enum impl trait use mod crate self Self match if else for while loop " +
                            "return break continue as where ref move async await dyn const static type unsafe extern in",
-               "constants": "true false None Some Ok Err", "line": ["//"], "block": [["/*", "*/"]], "quotes": ["\""]},
+               "constants": "true false None Some Ok Err", "types": "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 " +
+               "usize f32 f64 bool char str String Vec Option Result Box", "line": ["//"], "block": [["/*", "*/"]],
+               "quotes": ["\""], "capitals": true},
+      "java": {"keywords": JAVA, "constants": "true false null", "types": "int long short byte char float double boolean void String",
+               "line": ["//"], "block": [["/*", "*/"]], "quotes": ["\"\"\"", "\"", "'"], "capitals": true},
+      "kotlin": {"keywords": "fun val var class object interface if else when for while do return break continue " +
+                             "import package is in as try catch finally throw this super data sealed open override " +
+                             "private public internal protected companion init by suspend",
+                 "constants": "true false null", "types": "Int Long Short Byte Char Float Double Boolean Unit String Any",
+                 "line": ["//"], "block": [["/*", "*/"]], "quotes": ["\"\"\"", "\"", "'"], "capitals": true},
+      "swift": {"keywords": "func let var class struct enum protocol extension if else guard switch case default for " +
+                            "while repeat return break continue import in where as is try catch throw throws defer " +
+                            "self Self init deinit public private internal fileprivate static override mutating async await",
+                "constants": "true false nil", "types": "Int Double Float Bool String Character Array Dictionary Optional Any",
+                "line": ["//"], "block": [["/*", "*/"]], "quotes": ["\"\"\"", "\""], "capitals": true},
+      "csharp": {"keywords": "abstract as base break case catch class const continue default delegate do else enum " +
+                             "event explicit extern finally fixed for foreach goto if implicit in interface internal " +
+                             "is lock namespace new operator out override params private protected public readonly " +
+                             "ref return sealed sizeof static struct switch this throw try typeof unsafe using virtual " +
+                             "volatile while var async await record get set",
+                 "constants": "true false null", "types": "int long short byte char float double decimal bool void string object",
+                 "line": ["//"], "block": [["/*", "*/"]], "quotes": ["\"", "'"], "capitals": true},
+      "php": {"keywords": "function class interface trait extends implements public private protected static abstract " +
+                          "final if else elseif while for foreach as do switch case default break continue return new " +
+                          "use namespace try catch finally throw echo print require include fn match",
+              "constants": "true false null TRUE FALSE NULL", "line": ["//", "#"], "block": [["/*", "*/"]],
+              "quotes": ["\"", "'"], "capitals": true},
+      "lua": {"keywords": "and break do else elseif end for function goto if in local not or repeat return then until while",
+              "constants": "true false nil", "line": ["--"], "block": [["--[[", "]]"]], "quotes": ["\"", "'"]},
+      "haskell": {"keywords": "case class data default deriving do else if import in infix infixl infixr instance let " +
+                              "module newtype of then type where qualified as hiding",
+                  "constants": "True False Nothing Just", "line": ["--"], "block": [["{-", "-}"]], "quotes": ["\""],
+                  "capitals": true},
+      "elixir": {"keywords": "def defp defmodule defstruct defmacro do end if else unless case cond with fn when " +
+                             "import alias require use receive try rescue catch after raise in not and or",
+                 "constants": "true false nil", "line": ["#"], "quotes": ["\"\"\"", "\"", "'"], "capitals": true},
+      "zig": {"keywords": "const var fn pub return if else while for switch break continue struct enum union error " +
+                          "try catch defer errdefer comptime inline export extern test and or orelse unreachable",
+              "constants": "true false null undefined", "types": "u8 u16 u32 u64 usize i8 i16 i32 i64 isize f32 f64 bool void type anyerror",
+              "line": ["//"], "quotes": ["\"", "'"], "capitals": true},
+      "nim": {"keywords": "proc func method iterator template macro var let const type object enum if elif else when " +
+                          "case of for while in return break continue import from include export try except finally " +
+                          "raise discard yield and or not is isnot",
+              "constants": "true false nil", "types": "int float string bool char seq array", "line": ["#"],
+              "block": [["#[", "]#"]], "quotes": ["\"\"\"", "\"", "'"], "capitals": true},
       "shell": {"keywords": "if then else elif fi for while until do done case esac in function return local export " +
                             "readonly set unset source exit",
-                "constants": "true false", "line": ["#"], "block": [], "quotes": ["\"", "'"]},
+                "constants": "true false", "line": ["#"], "quotes": ["\"", "'"]},
       "sql": {"keywords": "select from where insert into values update set delete create table drop alter index join " +
                           "left right inner outer on as and or not is in order by group having limit offset primary key " +
                           "foreign references distinct union all case when then else end begin commit default unique",
-              "constants": "null true false", "line": ["--"], "block": [["/*", "*/"]], "quotes": ["'", "\""],
-              "fold": true},
-      "json": {"keywords": "", "constants": "true false null", "line": [], "block": [], "quotes": ["\""]},
-      "yaml": {"keywords": "", "constants": "true false null yes no", "line": ["#"], "block": [], "quotes": ["\"", "'"]}
+              "constants": "null true false", "types": "integer int text varchar char boolean real float date timestamp blob",
+              "line": ["--"], "block": [["/*", "*/"]], "quotes": ["'", "\""], "fold": true},
+      "json": {"constants": "true false null", "quotes": ["\""]},
+      "yaml": {"constants": "true false null yes no", "line": ["#"], "quotes": ["\"", "'"]},
+      "toml": {"constants": "true false", "line": ["#"], "quotes": ["\"\"\"", "'''", "\"", "'"], "mode": "ini"},
+      "ini": {"constants": "true false yes no on off", "line": [";", "#"], "quotes": ["\""], "mode": "ini"},
+      "dockerfile": {"keywords": "FROM RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD " +
+                                 "STOPSIGNAL HEALTHCHECK SHELL AS", "line": ["#"], "quotes": ["\"", "'"], "fold": true},
+      "makefile": {"keywords": "ifeq ifneq ifdef ifndef else endif include define endef export override", "line": ["#"],
+                   "quotes": ["\"", "'"], "mode": "make"},
+      "diff": {"mode": "diff"},
+      "html": {"line": [], "block": [["<!--", "-->"]], "quotes": ["\"", "'"], "mode": "markup"},
+      "css": {"keywords": "important media import keyframes font-face supports", "line": [], "block": [["/*", "*/"]],
+              "quotes": ["\"", "'"], "mode": "css"},
+      "markdown": {"mode": "markdown"}
     }
     ALIASES = {"d6": "d6", "ruby": "d6", "rb": "d6", "python": "python", "py": "python",
                "javascript": "javascript", "js": "javascript", "jsx": "javascript", "typescript": "javascript",
                "ts": "javascript", "tsx": "javascript", "go": "go", "golang": "go", "c": "c", "h": "c",
                "cpp": "c", "c++": "c", "hpp": "c", "cc": "c", "rust": "rust", "rs": "rust", "sh": "shell",
                "bash": "shell", "shell": "shell", "zsh": "shell", "console": "shell", "sql": "sql",
-               "json": "json", "yaml": "yaml", "yml": "yaml"}
+               "json": "json", "yaml": "yaml", "yml": "yaml", "java": "java", "kotlin": "kotlin", "kt": "kotlin",
+               "swift": "swift", "csharp": "csharp", "c#": "csharp", "cs": "csharp", "php": "php", "lua": "lua",
+               "haskell": "haskell", "hs": "haskell", "elixir": "elixir", "ex": "elixir", "exs": "elixir",
+               "zig": "zig", "nim": "nim", "toml": "toml", "ini": "ini", "cfg": "ini", "conf": "ini",
+               "dockerfile": "dockerfile", "docker": "dockerfile", "makefile": "makefile", "make": "makefile",
+               "mk": "makefile", "diff": "diff", "patch": "diff", "html": "html", "xml": "html", "svg": "html",
+               "xhtml": "html", "css": "css", "scss": "css", "markdown": "markdown", "md": "markdown"}
+
+    OPERATORS = "+-*/%=<>!&|^~?:"
+    PUNCTUATION = "()[]{},;."
 
     ## The language a fence's name stands for, or nil when it isn't one of these.
     def self.language(name: String)
@@ -83,15 +154,20 @@ module TerminalMarkdown
       language = TerminalMarkdown::Highlight.language(name)
       return [[code, nil]] if language == nil
       spec = LANGUAGES[language]
+      mode = spec["mode"]
+      return TerminalMarkdown::Highlight.line_tokens(code, mode) if mode == "diff" || mode == "markdown"
       fold = spec["fold"] == true
-      keywords = TerminalMarkdown::Highlight.words(fold ? spec["keywords"].downcase() : spec["keywords"])
-      constants = TerminalMarkdown::Highlight.words(fold ? spec["constants"].downcase() : spec["constants"])
+      keywords = TerminalMarkdown::Highlight.words(TerminalMarkdown::Highlight.folded(spec["keywords"] || "", fold))
+      constants = TerminalMarkdown::Highlight.words(TerminalMarkdown::Highlight.folded(spec["constants"] || "", fold))
+      types = TerminalMarkdown::Highlight.words(TerminalMarkdown::Highlight.folded(spec["types"] || "", fold))
       chars = code.chars()
       out = []
-      plain = StringBuilder.new()
       index = 0
       while index < chars.length()
         token = TerminalMarkdown::Highlight.token(chars, index, spec)
+        if token == nil && mode != nil
+          token = TerminalMarkdown::Highlight.mode_token(chars, index, mode)
+        end
         if token == nil && TerminalMarkdown::Highlight.word_char?(chars[index]) && !TerminalMarkdown::Highlight.word_char?(TerminalMarkdown.at(chars, index - 1))
           finish = index
           finish += 1 while TerminalMarkdown::Highlight.word_char?(TerminalMarkdown.at(chars, finish))
@@ -105,40 +181,139 @@ module TerminalMarkdown
             kind = "syntax_keyword"
           elsif constants[key]
             kind = "syntax_constant"
+          elsif types[key]
+            kind = "syntax_type"
+          elsif TerminalMarkdown.at(chars, finish) == "("
+            kind = "syntax_function"
+          elsif spec["capitals"] == true && word.match?(Regexp.new("^[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*$"))
+            kind = "syntax_type"
           end
           token = [finish - index, kind]
         end
-        if token == nil || token[1] == nil
-          length = token == nil ? 1 : token[0]
-          plain.append(chars.slice(index, length).join(""))
-          index += length
-          next
+        if token == nil
+          char = chars[index]
+          kind = nil
+          kind = "syntax_operator" if OPERATORS.include?(char)
+          kind = "syntax_punctuation" if PUNCTUATION.include?(char)
+          token = [1, kind]
         end
-        out.push([plain.to_s(), nil]) if plain.to_s() != ""
-        plain = StringBuilder.new()
-        out.push([chars.slice(index, token[0]).join(""), token[1]])
+        TerminalMarkdown::Highlight.push(out, chars.slice(index, token[0]).join(""), token[1])
         index += token[0]
       end
-      out.push([plain.to_s(), nil]) if plain.to_s() != ""
       out
+    end
+
+    def self.folded(text: String, fold: Bool) -> String = fold ? text.downcase() : text
+
+    # Adds a token, joining plain text to plain text before it.
+    def self.push(out: Array, text: String, kind)
+      if kind == nil && !out.empty?() && out[-1][1] == nil
+        out[-1] = [out[-1][0] + text, nil]
+      else
+        out.push([text, kind])
+      end
+    end
+
+    # Whole-line tokens: diff lines added and removed, Markdown headings and quotes.
+    def self.line_tokens(code: String, mode: String) -> Array
+      out = []
+      lines = TerminalPaint.lines(code)
+      lines.each_with_index() do |line, index|
+        text = index < lines.length() - 1 ? line + "\n" : line
+        kind = nil
+        if mode == "diff"
+          if line.start_with?("+++") || line.start_with?("---") || line.start_with?("@@")
+            kind = "syntax_keyword"
+          elsif line.start_with?("+")
+            kind = "syntax_inserted"
+          elsif line.start_with?("-")
+            kind = "syntax_deleted"
+          end
+        else
+          kind = "syntax_keyword" if line.match?(Regexp.new("^ {0,3}#"))
+          kind = "syntax_comment" if line.match?(Regexp.new("^ {0,3}>"))
+          kind = "syntax_string" if line.match?(Regexp.new("^ {0,3}(```|~~~)"))
+        end
+        if kind != nil && text.end_with?("\n")
+          out.push([line, kind])
+          TerminalMarkdown::Highlight.push(out, "\n", nil)
+        else
+          TerminalMarkdown::Highlight.push(out, text, kind)
+        end
+      end
+      out
+    end
+
+    # Tokens particular to a kind of file: INI and TOML sections and keys, Makefile targets
+    # and variables, markup tags, CSS selectors and properties. [length, style name], or nil.
+    def self.mode_token(chars: Array, index: Int, mode: String)
+      line_start = index == 0 || chars[index - 1] == "\n"
+      rest = TerminalMarkdown::Highlight.rest_of_line(chars, index)
+      if mode == "ini" && line_start
+        found = Regexp.new("^\\[[^\\]\n]*\\]").match(rest)
+        return [found[0].length(), "syntax_type"] if found != nil
+        found = Regexp.new("^[A-Za-z0-9_.\\-]+(?=[ \t]*=)").match(rest)
+        return [found[0].length(), "syntax_function"] if found != nil
+      end
+      if mode == "make"
+        if line_start
+          found = Regexp.new("^[A-Za-z0-9_.%/\\-]+(?=[ \t]*:[^=])").match(rest)
+          return [found[0].length(), "syntax_function"] if found != nil
+        end
+        found = Regexp.new("^\\$[({][A-Za-z0-9_]+[)}]").match(rest)
+        return [found[0].length(), "syntax_constant"] if found != nil
+      end
+      if mode == "markup"
+        found = Regexp.new("^</?[A-Za-z][A-Za-z0-9:\\-]*").match(rest)
+        return [found[0].length(), "syntax_keyword"] if found != nil
+        found = Regexp.new("^/?>").match(rest)
+        return [found[0].length(), "syntax_keyword"] if found != nil
+        found = Regexp.new("^[A-Za-z][A-Za-z0-9:\\-]*(?==)").match(rest)
+        return [found[0].length(), "syntax_function"] if found != nil
+      end
+      if mode == "css"
+        found = Regexp.new("^[A-Za-z\\-]+(?=[ \t]*:[^:])").match(rest)
+        return [found[0].length(), "syntax_function"] if found != nil && TerminalMarkdown::Highlight.inside_braces?(chars, index)
+        found = Regexp.new("^#[0-9a-fA-F]{3,8}\\b").match(rest)
+        return [found[0].length(), "syntax_number"] if found != nil
+        found = Regexp.new("^[.#][A-Za-z_\\-][A-Za-z0-9_\\-]*").match(rest)
+        return [found[0].length(), "syntax_type"] if found != nil && !TerminalMarkdown::Highlight.inside_braces?(chars, index)
+      end
+      nil
+    end
+
+    def self.rest_of_line(chars: Array, index: Int) -> String
+      finish = index
+      finish += 1 while finish < chars.length() && chars[finish] != "\n"
+      chars.slice(index, finish - index).join("")
+    end
+
+    # Whether `index` sits inside a { } block, for CSS.
+    def self.inside_braces?(chars: Array, index: Int) -> Bool
+      depth = 0
+      (0...index).each() do |position|
+        depth += 1 if chars[position] == "{"
+        depth -= 1 if chars[position] == "}"
+      end
+      depth > 0
     end
 
     # A comment or string starting at `index`: [length, style name], or nil.
     def self.token(chars: Array, index: Int, spec: Hash)
-      spec["block"].each() do |pair|
+      (spec["block"] || []).each() do |pair|
         next unless TerminalMarkdown::Highlight.at?(chars, index, pair[0])
         finish = index + pair[0].length()
         finish += 1 while finish < chars.length() && !TerminalMarkdown::Highlight.at?(chars, finish, pair[1])
         finish = [finish + pair[1].length(), chars.length()].min()
         return [finish - index, "syntax_comment"]
       end
-      spec["line"].each() do |start|
+      (spec["line"] || []).each() do |start|
         next unless TerminalMarkdown::Highlight.at?(chars, index, start)
         finish = index
         finish += 1 while finish < chars.length() && chars[finish] != "\n"
         return [finish - index, "syntax_comment"]
       end
-      spec["quotes"].each() do |quote|
+      (spec["quotes"] || []).each() do |quote|
         next unless TerminalMarkdown::Highlight.at?(chars, index, quote)
         # Backticks and triple quotes may span lines; other strings end at the line.
         multi = quote.length() > 1 || quote == "`"

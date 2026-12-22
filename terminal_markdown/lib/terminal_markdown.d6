@@ -24,11 +24,49 @@ module TerminalMarkdown
   def self.at(items: Array, index: Int) = index >= 0 && index < items.length() ? items[index] : nil
 
   ## Renders `source` to fit `width` columns, margin included, with `theme` (a
-  ## `TerminalMarkdown::Theme`; dark by default).
-  def self.render(source: String, width: Int = 80, theme = nil) -> String
-    theme = theme || TerminalMarkdown::Theme.dark()
+  ## `TerminalMarkdown::Theme`; by default the one `TERMINAL_MARKDOWN_STYLE` names, or dark).
+  ## `options` is a Hash:
+  ##
+  ## - `"emoji"`: turns `:shortcodes:` such as `:tada:` into emoji (off by default).
+  ## - `"preserve_newlines"`: keeps single newlines in paragraphs as line breaks (off).
+  ## - `"base_url"`: what relative links and images resolve against.
+  ## - `"hyperlinks"`: draws links as OSC 8 hyperlinks, their text alone; `:auto` (the
+  ##   default) does so whenever the output has colors.
+  ## - `"table_wrap"`: wraps table cells that don't fit (on); `false` cuts them with "…".
+  ## - `"inline_table_links"`: shows links in tables where they are; by default they're
+  ##   numbered and listed under the table.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_markdown"
+  ##
+  ## TerminalMarkdown.render("Ship it :rocket:", 40, TerminalMarkdown::Theme.plain(), {"emoji": true})   # => "  Ship it 🚀"
+  ## ```
+  def self.render(source: String, width: Int = 80, theme = nil, options: Hash = {}) -> String
+    theme = theme || TerminalMarkdown::Theme.from_env()
     blocks = TerminalMarkdown::Parser.new().parse(source)
-    TerminalMarkdown::Renderer.new(theme).document(blocks, width)
+    TerminalMarkdown::Renderer.new(theme, options).document(blocks, width)
+  end
+
+  ## `target` resolved against `base`: unchanged when it has a scheme, starts with `#` or
+  ## `base` is nil; from `base`'s site when it starts with `/`; otherwise from `base`'s
+  ## directory.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_markdown"
+  ##
+  ## TerminalMarkdown.resolve_url("https://x.dev/docs/guide.md", "api.md")    # => "https://x.dev/docs/api.md"
+  ## TerminalMarkdown.resolve_url("https://x.dev/docs/guide.md", "/logo.png") # => "https://x.dev/logo.png"
+  ## ```
+  def self.resolve_url(base, target: String) -> String
+    return target if base == nil || base == "" || target == "" || target.start_with?("#")
+    return target if target.match?(Regexp.new("^[A-Za-z][A-Za-z0-9+.\\-]*:"))
+    site = Regexp.new("^([A-Za-z][A-Za-z0-9+.\\-]*:)?(//[^/]*)?").match(base)
+    origin = site == nil ? "" : site[0]
+    return (site == nil || site[1] == nil ? "" : site[1]) + target if target.start_with?("//")
+    return origin + target if target.start_with?("/")
+    rest = base.slice(origin.length(), base.length() - origin.length())
+    directory = rest.include?("/") ? rest.slice(0, rest.rindex("/") + 1) : "/"
+    origin + directory + target
   end
 
   ## How rendered Markdown looks: a `TerminalPaint::Style` for each part, the characters for
@@ -66,7 +104,41 @@ module TerminalMarkdown
 
     def self.base() -> Hash
       {"bullet": "•", "quote_bar": "│ ", "rule_char": "─", "heading_prefix": true,
-       "code_indent": 2, "margin": 2, "definition_marker": "→ "}
+       "code_indent": 2, "margin": 2, "definition_marker": "→ ", "task_done": "[✓] ", "task_open": "[ ] ",
+       "table_chars": TerminalPaint::Border.normal()}
+    end
+
+    # Styles for code tokens from a palette: keyword, string, comment, number, function, type,
+    # operator, inserted and deleted colors.
+    def self.syntax(colors: Array) -> Hash
+      s = TerminalPaint::Style.new()
+      {"syntax_keyword": s.foreground(colors[0]), "syntax_string": s.foreground(colors[1]),
+       "syntax_comment": s.foreground(colors[2]).italic(), "syntax_number": s.foreground(colors[3]),
+       "syntax_constant": s.foreground(colors[3]), "syntax_function": s.foreground(colors[4]),
+       "syntax_type": s.foreground(colors[5]), "syntax_operator": s.foreground(colors[6]),
+       "syntax_inserted": s.foreground(colors[7]), "syntax_deleted": s.foreground(colors[8])}
+    end
+
+    # A colored theme from a palette: accent (headings), heading 1 foreground and background,
+    # text, code foreground and background, link, link text, muted (quotes, rules, borders),
+    # highlight (tasks, footnotes, images), then the syntax colors.
+    def self.palette(colors: Hash, syntax: Array) -> TerminalMarkdown::Theme
+      s = TerminalPaint::Style.new()
+      accent = s.bold().foreground(colors["accent"])
+      TerminalMarkdown::Theme.new(TerminalMarkdown::Theme.base().merge({
+        "heading1": s.bold().foreground(colors["title"]).background(colors["title_background"]).padding(0, 1),
+        "heading2": accent, "heading3": accent, "heading4": accent, "heading5": accent,
+        "heading6": s.foreground(colors["accent"]),
+        "text": s.foreground(colors["text"]), "strong": s.bold(), "emphasis": s.italic(),
+        "strikethrough": s.strikethrough(), "code": s.foreground(colors["code"]).background(colors["code_background"]),
+        "code_block": s.foreground(colors["muted"]), "link": s.foreground(colors["link"]).underline(),
+        "link_text": s.foreground(colors["link_text"]).bold(), "image": s.foreground(colors["highlight"]),
+        "quote": s.foreground(colors["muted"]), "rule": s.foreground(colors["muted"]),
+        "bullet_style": s.foreground(colors["text"]), "task": s.foreground(colors["highlight"]),
+        "table_header": s.bold(), "table_border": s.foreground(colors["muted"]),
+        "footnote": s.foreground(colors["highlight"]), "definition_term": s.bold(),
+        "definition_marker_style": s.foreground(colors["muted"])
+      }).merge(TerminalMarkdown::Theme.syntax(syntax)))
     end
 
     ## Colors for a dark background.
@@ -86,7 +158,9 @@ module TerminalMarkdown
         "syntax_keyword": s.foreground(141), "syntax_string": s.foreground(150),
         "syntax_comment": s.foreground(242).italic(), "syntax_number": s.foreground(215),
         "syntax_constant": s.foreground(215), "footnote": s.foreground(212),
-        "definition_term": s.bold(), "definition_marker_style": s.foreground(240)
+        "definition_term": s.bold(), "definition_marker_style": s.foreground(240),
+        "syntax_function": s.foreground(117), "syntax_type": s.foreground(179), "syntax_operator": s.foreground(246),
+        "syntax_inserted": s.foreground(114), "syntax_deleted": s.foreground(203)
       }))
     end
 
@@ -107,7 +181,9 @@ module TerminalMarkdown
         "syntax_keyword": s.foreground(91), "syntax_string": s.foreground(28),
         "syntax_comment": s.foreground(245).italic(), "syntax_number": s.foreground(166),
         "syntax_constant": s.foreground(166), "footnote": s.foreground(205),
-        "definition_term": s.bold(), "definition_marker_style": s.foreground(249)
+        "definition_term": s.bold(), "definition_marker_style": s.foreground(249),
+        "syntax_function": s.foreground(25), "syntax_type": s.foreground(130), "syntax_operator": s.foreground(240),
+        "syntax_inserted": s.foreground(28), "syntax_deleted": s.foreground(160)
       }))
     end
 
@@ -117,6 +193,157 @@ module TerminalMarkdown
     ## `dark` or `light`, by `TerminalPaint.dark_background?`.
     def self.auto() -> TerminalMarkdown::Theme
       TerminalPaint.dark_background?() ? TerminalMarkdown::Theme.dark() : TerminalMarkdown::Theme.light()
+    end
+
+    ## Dracula's colors, for a dark background.
+    def self.dracula() -> TerminalMarkdown::Theme
+      TerminalMarkdown::Theme.palette({"accent": "#bd93f9", "title": "#282a36", "title_background": "#bd93f9",
+        "text": "#f8f8f2", "code": "#50fa7b", "code_background": "#44475a", "link": "#8be9fd",
+        "link_text": "#ff79c6", "muted": "#6272a4", "highlight": "#ffb86c"},
+        ["#ff79c6", "#f1fa8c", "#6272a4", "#bd93f9", "#50fa7b", "#8be9fd", "#ff79c6", "#50fa7b", "#ff5555"])
+    end
+
+    ## Pinks, for a dark background.
+    def self.pink() -> TerminalMarkdown::Theme
+      TerminalMarkdown::Theme.palette({"accent": 212, "title": 230, "title_background": 212, "text": 252,
+        "code": 212, "code_background": 236, "link": 219, "link_text": 212, "muted": 244, "highlight": 218},
+        [212, 219, 244, 218, 213, 225, 212, 114, 203])
+    end
+
+    ## Tokyo Night's colors, for a dark background.
+    def self.tokyo_night() -> TerminalMarkdown::Theme
+      TerminalMarkdown::Theme.palette({"accent": "#7aa2f7", "title": "#1a1b26", "title_background": "#7aa2f7",
+        "text": "#a9b1d6", "code": "#9ece6a", "code_background": "#292e42", "link": "#7dcfff",
+        "link_text": "#bb9af7", "muted": "#565f89", "highlight": "#e0af68"},
+        ["#bb9af7", "#9ece6a", "#565f89", "#ff9e64", "#7aa2f7", "#2ac3de", "#89ddff", "#9ece6a", "#f7768e"])
+    end
+
+    ## No colors, and ASCII characters only: `*` bullets, `| ` quotes, `-` rules, `[x]` tasks and
+    ## `+-+` tables. For terminals and fonts without box drawing.
+    def self.ascii() -> TerminalMarkdown::Theme
+      TerminalMarkdown::Theme.new(TerminalMarkdown::Theme.base().merge({"bullet": "*", "quote_bar": "| ",
+        "rule_char": "-", "definition_marker": "-> ", "task_done": "[x] ", "task_open": "[ ] ",
+        "table_chars": TerminalPaint::Border.ascii()}))
+    end
+
+    ## For output that isn't a terminal: no colors or attributes, as `plain`.
+    def self.notty() -> TerminalMarkdown::Theme = TerminalMarkdown::Theme.plain()
+
+    NAMES = ["dark", "light", "plain", "auto", "dracula", "pink", "tokyo_night", "ascii", "notty"]
+
+    ## A built-in theme by name: one of `NAMES` (`"tokyo-night"` works too); nil for another
+    ## name.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_markdown"
+    ##
+    ## TerminalMarkdown::Theme.named("ascii").get("bullet")   # => "*"
+    ## TerminalMarkdown::Theme.named("nope")                  # => nil
+    ## ```
+    def self.named(name: String) -> TerminalMarkdown::Theme | Nil
+      case name.downcase().gsub("-", "_")
+      when "dark" then TerminalMarkdown::Theme.dark()
+      when "light" then TerminalMarkdown::Theme.light()
+      when "plain" then TerminalMarkdown::Theme.plain()
+      when "auto" then TerminalMarkdown::Theme.auto()
+      when "dracula" then TerminalMarkdown::Theme.dracula()
+      when "pink" then TerminalMarkdown::Theme.pink()
+      when "tokyo_night" then TerminalMarkdown::Theme.tokyo_night()
+      when "ascii" then TerminalMarkdown::Theme.ascii()
+      when "notty" then TerminalMarkdown::Theme.notty()
+      else nil
+      end
+    end
+
+    ## The theme `TERMINAL_MARKDOWN_STYLE` names, a built-in name or the path of a JSON style
+    ## file, or `fallback` (`dark` by default) when it's unset. `render` uses it when given no
+    ## theme. Raises `ArgumentError` when it names neither.
+    def self.from_env(fallback = nil) -> TerminalMarkdown::Theme
+      setting = ENV["TERMINAL_MARKDOWN_STYLE"]
+      return fallback || TerminalMarkdown::Theme.dark() if setting == nil || setting == ""
+      found = TerminalMarkdown::Theme.named(setting)
+      return found if found != nil
+      return TerminalMarkdown::Theme.from_file(setting) if File.exist?(setting)
+      raise ArgumentError.new("TERMINAL_MARKDOWN_STYLE is neither a theme (#{NAMES.join(", ")}) nor a file: #{setting}")
+    end
+
+    ## A theme from a JSON style file (see `from_json`).
+    def self.from_file(path: String) -> TerminalMarkdown::Theme = TerminalMarkdown::Theme.from_json(File.read(path))
+
+    ## A theme from a style in Glamour's JSON format, starting from `plain`: `document`
+    ## (`margin`, colors), `heading` and `h1` to `h6` (an `h2` prefix with `#` keeps the `## `
+    ## prefixes), `paragraph` or `text`, `emph`, `strong`, `strikethrough`, `block_quote`
+    ## (`indent_token`), `hr` (`format`), `item` (`block_prefix`), `task` (`ticked`,
+    ## `unticked`), `link`, `link_text`, `image`, `code`, `code_block` (`margin`, and `chroma`
+    ## for token colors), `table` and `definition_term`. Each takes `color`,
+    ## `background_color`, `bold`, `italic`, `underline`, `crossed_out`, `faint`, `inverse`
+    ## and `blink`. Other keys are ignored.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_markdown"
+    ##
+    ## theme = TerminalMarkdown::Theme.from_json("{\"document\": {\"margin\": 0}, \"item\": {\"block_prefix\": \"- \"}}")
+    ## TerminalMarkdown.render("* a", 20, theme)   # => "- a"
+    ## ```
+    def self.from_json(text: String) -> TerminalMarkdown::Theme
+      data = JSON.parse(text)
+      settings = TerminalMarkdown::Theme.base()
+      document = data["document"] || {}
+      settings["margin"] = document["margin"].to_i() if document["margin"] != nil
+      text_element = TerminalMarkdown::Theme.merged(document, data["paragraph"] || data["text"] || {})
+      settings["text"] = TerminalMarkdown::Theme.element_style(text_element)
+      heading = data["heading"] || {}
+      (1..6).each() do |level|
+        element = TerminalMarkdown::Theme.merged(heading, data["h#{level}"] || {})
+        settings["heading#{level}"] = TerminalMarkdown::Theme.element_style(element)
+      end
+      second = data["h2"] || {}
+      settings["heading_prefix"] = (second["prefix"] || "").include?("#")
+      pairs = {"emph": "emphasis", "strong": "strong", "strikethrough": "strikethrough", "block_quote": "quote",
+               "hr": "rule", "task": "task", "link": "link", "link_text": "link_text", "image": "image",
+               "code": "code", "code_block": "code_block", "table": "table_border", "definition_term": "definition_term"}
+      pairs.each() do |key, name|
+        settings[name] = TerminalMarkdown::Theme.element_style(data[key]) if data[key].is_a?(Hash)
+      end
+      quote = data["block_quote"] || {}
+      settings["quote_bar"] = quote["indent_token"] if quote["indent_token"] != nil
+      rule = data["hr"] || {}
+      shown = (rule["format"] || "").strip()
+      settings["rule_char"] = shown.chars()[0] if shown != ""
+      item = data["item"] || {}
+      settings["bullet"] = item["block_prefix"].rstrip() if item["block_prefix"] != nil
+      task = data["task"] || {}
+      settings["task_done"] = task["ticked"] if task["ticked"] != nil
+      settings["task_open"] = task["unticked"] if task["unticked"] != nil
+      block = data["code_block"] || {}
+      settings["code_indent"] = block["margin"].to_i() if block["margin"] != nil
+      chroma = block["chroma"] || {}
+      tokens = {"keyword": "syntax_keyword", "literal_string": "syntax_string", "comment": "syntax_comment",
+                "literal_number": "syntax_number", "name_constant": "syntax_constant", "name_function": "syntax_function",
+                "name_class": "syntax_type", "keyword_type": "syntax_type", "operator": "syntax_operator",
+                "punctuation": "syntax_punctuation", "generic_inserted": "syntax_inserted", "generic_deleted": "syntax_deleted"}
+      tokens.each() do |key, name|
+        settings[name] = TerminalMarkdown::Theme.element_style(chroma[key]) if chroma[key].is_a?(Hash)
+      end
+      TerminalMarkdown::Theme.new(settings)
+    end
+
+    # `over`'s keys on top of `under`'s.
+    def self.merged(under: Hash, over: Hash) -> Hash = under.merge(over)
+
+    # A style from a Glamour style element.
+    def self.element_style(element: Hash) -> TerminalPaint::Style
+      style = TerminalPaint::Style.new()
+      style = style.foreground(element["color"]) if element["color"] != nil
+      style = style.background(element["background_color"]) if element["background_color"] != nil
+      style = style.bold() if element["bold"] == true
+      style = style.italic() if element["italic"] == true
+      style = style.underline() if element["underline"] == true
+      style = style.strikethrough() if element["crossed_out"] == true
+      style = style.faint() if element["faint"] == true
+      style = style.reverse() if element["inverse"] == true
+      style = style.blink() if element["blink"] == true
+      style
     end
   end
 
@@ -480,15 +707,16 @@ module TerminalMarkdown
 
   ## Draws parsed blocks with a theme. `TerminalMarkdown.render` makes one for you.
   class Renderer
-    def initialize(theme: TerminalMarkdown::Theme)
+    def initialize(theme: TerminalMarkdown::Theme, options: Hash = {})
       @theme = theme
+      @options = options
       @notes = {}
     end
 
     def style(name: String) -> TerminalPaint::Style = @theme.get(name)
 
-    # Inline Markdown, with footnote references numbered.
-    def inline() -> TerminalMarkdown::Inline = TerminalMarkdown::Inline.new(@theme, @notes)
+    # Inline Markdown, with footnote references numbered. Links go into `links` when given.
+    def inline(links = nil) -> TerminalMarkdown::Inline = TerminalMarkdown::Inline.new(@theme, @notes, @options, links)
 
     ## The whole document: blocks fitted to `width`, then the margin.
     def document(blocks: Array, width: Int) -> String
@@ -578,10 +806,16 @@ module TerminalMarkdown
     end
 
     def paragraph(text: String, width: Int) -> Array
-      # A line ending in two spaces or a backslash breaks; other newlines are spaces.
-      pieces = text.split("\n").map_with_index() do |line, index|
+      # A line ending in two spaces or a backslash breaks; other newlines are spaces, unless
+      # newlines are preserved.
+      keep = @options["preserve_newlines"] == true
+      lines = text.split("\n")
+      pieces = lines.map_with_index() do |line, index|
+        last = index == lines.length() - 1
         if line.end_with?("  ") || line.end_with?("\\")
-          line.sub(Regexp.new("( +|\\\\)$"), "") + "\n"
+          line.sub(Regexp.new("( +|\\\\)$"), "") + (last ? "" : "\n")
+        elsif keep && !last
+          line.strip() + "\n"
         else
           line.strip() + " "
         end
@@ -617,7 +851,7 @@ module TerminalMarkdown
         marker = block["ordered"] ? "#{block["start"] + index}. " : @theme.get("bullet") + " "
         marker = self.style("bullet_style").render(marker)
         if item["task"] != nil
-          marker = marker + self.style("task").render(item["task"] ? "[✓] " : "[ ] ")
+          marker = marker + self.style("task").render(item["task"] ? @theme.get("task_done") : @theme.get("task_open"))
         end
         room = [width - TerminalPaint.width(marker), 1].max()
         inner = self.blocks(item["blocks"], room, true)
@@ -631,13 +865,15 @@ module TerminalMarkdown
     end
 
     def table(block: Hash, width: Int) -> Array
-      inline = self.inline()
+      # Links in cells are numbered and listed under the table, unless shown inline.
+      links = @options["inline_table_links"] == true ? nil : []
+      inline = self.inline(links)
       header = block["header"].map() do |cell| inline.render(cell) end
       count = header.length()
       rows = block["rows"].map() do |row|
         (0...count).map() do |column| inline.render(TerminalMarkdown.at(row, column) || "") end
       end
-      # Each column as wide as its widest cell, the widest cut until the table fits.
+      # Each column as wide as its widest cell, the widest narrowed until the table fits.
       widths = (0...count).map() do |column|
         widest = TerminalPaint.width(header[column])
         rows.each() do |row| widest = [widest, TerminalPaint.width(row[column])].max() end
@@ -648,25 +884,45 @@ module TerminalMarkdown
         widest = widths.index(widths.max())
         widths[widest] -= 1
       end
+      wrap = @options["table_wrap"] != false
+      chars = @theme.get("table_chars")
       border = self.style("table_border")
-      def table_line(cells)
-        parts = cells.map_with_index() do |cell, column|
-          cut = TerminalPaint.width(cell) > widths[column] ? TerminalPaint.truncate(cell, widths[column] - 1) + "…" : cell
-          gap = widths[column] - TerminalPaint.width(cut)
-          where = TerminalMarkdown.at(block["align"], column) || :left
-          before, after = TerminalPaint.split(gap, TerminalPaint.position(where))
-          " " + " " * before + cut + " " * after + " "
+      def table_lines(cells)
+        blocks = cells.map_with_index() do |cell, column|
+          if wrap
+            TerminalPaint.wrap(cell, widths[column])
+          else
+            [TerminalPaint.width(cell) > widths[column] ? TerminalPaint.truncate(cell, widths[column] - 1) + "…" : cell]
+          end
         end
-        border.render("│") + parts.join(border.render("│")) + border.render("│")
+        height = 1
+        blocks.each() do |lines| height = [height, lines.length()].max() end
+        (0...height).map() do |line|
+          parts = blocks.map_with_index() do |lines, column|
+            cell = line < lines.length() ? lines[line] : ""
+            gap = [widths[column] - TerminalPaint.width(cell), 0].max()
+            where = TerminalMarkdown.at(block["align"], column) || :left
+            before, after = TerminalPaint.split(gap, TerminalPaint.position(where))
+            " " + " " * before + cell + " " * after + " "
+          end
+          border.render(chars.left()) + parts.join(border.render(chars.left())) + border.render(chars.right())
+        end
       end
-      def table_rule(left, middle, right)
-        border.render(left + widths.map() do |w| "─" * (w + 2) end.join(middle) + right)
+      def table_rule(left, middle, right, fill)
+        border.render(left + widths.map() do |w| fill * (w + 2) end.join(middle) + right)
       end
-      out = [table_rule("┌", "┬", "┐")]
-      out.push(table_line(header.map() do |cell| self.style("table_header").render(cell) end))
-      out.push(table_rule("├", "┼", "┤"))
-      rows.each() do |row| out.push(table_line(row)) end
-      out.push(table_rule("└", "┴", "┘"))
+      out = [table_rule(chars.top_left(), chars.middle_top(), chars.top_right(), chars.top())]
+      out = out + table_lines(header.map() do |cell| self.style("table_header").render(cell) end)
+      out.push(table_rule(chars.middle_left(), chars.middle(), chars.middle_right(), chars.top()))
+      rows.each() do |row| out = out + table_lines(row) end
+      out.push(table_rule(chars.bottom_left(), chars.middle_bottom(), chars.bottom_right(), chars.bottom()))
+      if links != nil && !links.empty?()
+        out.push("")
+        links.each_with_index() do |target, index|
+          line = self.style("footnote").render("[#{index + 1}]") + " " + self.style("link").render(target)
+          out = out + TerminalPaint.wrap(line, width)
+        end
+      end
       out
     end
   end
@@ -678,9 +934,41 @@ module TerminalMarkdown
     PUNCTUATION = "!\"$#%&'()*+,-./:;<=>?@[\\]^_`{|}~"
     AUTOLINK = Regexp.new("^<((?:https?|mailto):[^ <>]+)>")
 
-    def initialize(theme: TerminalMarkdown::Theme, notes: Hash = {})
+    EMOJI_CODE = Regexp.new("^:([a-z0-9_+\\-]+):")
+
+    def initialize(theme: TerminalMarkdown::Theme, notes: Hash = {}, options: Hash = {}, links = nil)
       @theme = theme
       @notes = notes
+      @options = options
+      @links = links
+    end
+
+    # Whether links become OSC 8 hyperlinks.
+    def hyperlinks?() -> Bool
+      setting = @options["hyperlinks"]
+      setting = :auto if setting == nil
+      setting == :auto ? TerminalPaint.profile() != :none : setting == true
+    end
+
+    # `text` linked to `target` with OSC 8.
+    def self.linked(text: String, target: String) -> String = "\e]8;;#{target}\e\\" + text + TerminalPaint::LINK_END
+
+    # A link's target where it was written: after the text, as a hyperlink, or numbered and
+    # listed under the table it's in.
+    def show_link(shown: String, target: String, out: StringBuilder)
+      target = TerminalMarkdown.resolve_url(@options["base_url"], target)
+      if @links != nil && target != ""
+        @links.push(target)
+        out.append(self.hyperlinks?() ? TerminalMarkdown::Inline.linked(shown, target) : shown)
+        out.append(self.style("footnote").render("[#{@links.length()}]"))
+        return nil
+      end
+      if self.hyperlinks?() && target != ""
+        out.append(TerminalMarkdown::Inline.linked(shown, target))
+        return nil
+      end
+      out.append(shown)
+      out.append(" " + self.style("link").render(target)) if target != "" && TerminalPaint.strip(shown) != target
     end
 
     # A footnote reference `[^label]` with a known label: the characters taken, or 0.
@@ -733,7 +1021,16 @@ module TerminalMarkdown
         if char == "<"
           found = AUTOLINK.match(chars.drop(index).join(""))
           if found != nil
-            out.append(self.style("link").render(found[1]))
+            self.show_link(self.style("link").render(found[1]), found[1], out)
+            index += found[0].length()
+            next
+          end
+        end
+        if char == ":" && @options["emoji"] == true
+          found = EMOJI_CODE.match(chars.slice(index, [chars.length() - index, 40].min()).join(""))
+          emoji = found == nil ? nil : TerminalMarkdown::EMOJI[found[1]]
+          if emoji != nil
+            out.append(emoji)
             index += found[0].length()
             next
           end
@@ -803,11 +1100,10 @@ module TerminalMarkdown
       target = chars.slice(close + 2, finish - close - 2).join("").strip()
       target = target.split(" ")[0] || ""
       if image
+        target = TerminalMarkdown.resolve_url(@options["base_url"], target)
         out.append(self.style("image").render("Image: #{label} →") + " " + self.style("link").render(target))
       else
-        shown = self.render(label)
-        out.append(self.style("link_text").render(shown))
-        out.append(" " + self.style("link").render(target)) if target != "" && TerminalPaint.strip(shown) != target
+        self.show_link(self.style("link_text").render(self.render(label)), target, out)
       end
       finish + 1 - start
     end
@@ -856,3 +1152,4 @@ module TerminalMarkdown
 end
 
 require "./terminal_markdown/highlight"
+require "./terminal_markdown/emoji"
