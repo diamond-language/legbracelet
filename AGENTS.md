@@ -17,4 +17,7 @@ the d6 repository (`../d6` in the workspace).
   repository, and record it in d6's `applications/registry/deploy/PRODUCTION.md`. Then
   update the pinned commit in d6's `applications/registry/external-cuts.json`, so the docs
   site shows the published version.
+- Test behavior that needs a real terminal (terminal_program's raw mode, signals, exec,
+  suspend, images) in a private tmux server: `tmux -L NAME new-session -d`, `send-keys`,
+  `capture-pane -p`, then `kill-server`. Never in the owner's own tmux or terminal.
 - Keep each cut's LICENSE notice of the Charm library it ports. Port designs, not code.
