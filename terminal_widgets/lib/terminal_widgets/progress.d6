@@ -25,6 +25,8 @@ module TerminalWidgets
       @frequency = 18.0
       @damping = 1.0
       @clock = nil
+      @id = TerminalWidgets.next_id()
+      @sequence = 0
     end
 
     def width(n: Int)
@@ -114,6 +116,43 @@ module TerminalWidgets
 
     ## Whether the bar is still on its way to its target.
     def animating?() -> Bool = (@shown - @target).abs() > 0.001 || @velocity.abs() > 0.001
+
+    # Seconds between animation frames under the runtime.
+    FRAME = 1.0 / 60
+
+    ## This bar's id, which its animation ticks carry.
+    def id() -> Int = @id
+
+    ## Under the terminal_program runtime: sets where the bar should go, at `now`
+    ## (`Time.monotonic()`), and returns the command that animates it there. Pass every
+    ## message to `handle`.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## bar = TerminalWidgets::Progress.new(10, false)
+    ## cmd = bar.set_percent_command(1.0, 0.0)
+    ## bar.handle(TerminalProgram::TickMsg.new(0.0, cmd.args()[1]), 2.0)   # => nil
+    ## bar.view()   # => "██████████"
+    ## ```
+    def set_percent_command(percent, now = nil) -> TerminalProgram::Cmd
+      now = Time.monotonic() if now == nil
+      self.at(now)
+      self.set_percent(percent)
+      @sequence += 1
+      TerminalWidgets.tick_for(@id, @sequence, FRAME)
+    end
+
+    ## `increment`, under the runtime, as `set_percent_command`.
+    def increment_command(amount, now = nil) -> TerminalProgram::Cmd = self.set_percent_command(@target + amount.to_f(), now)
+
+    ## Takes a message from the runtime, at `now`: the bar's own tick moves it along and
+    ## returns the next frame's tick until it arrives, then nil.
+    def handle(msg, now = nil)
+      return nil unless TerminalWidgets.tick_of?(msg, @id, @sequence)
+      self.at(now == nil ? Time.monotonic() : now)
+      self.animating?() ? TerminalWidgets.tick_for(@id, @sequence, FRAME) : nil
+    end
 
     # Steps the spring `seconds` forward, in small steps so it stays stable.
     def advance(seconds: Float)

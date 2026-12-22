@@ -19,6 +19,7 @@
 ## input.value()   # => "h!i"
 ## ```
 require_cut "terminal_paint"
+require_cut "terminal_program"
 
 module TerminalWidgets
   ## A set of keys that do one thing, with how help shows it: for example
@@ -168,6 +169,7 @@ module TerminalWidgets
   end
 end
 
+require "./terminal_widgets/ticks"
 require "./terminal_widgets/cursor"
 require "./terminal_widgets/spinner"
 require "./terminal_widgets/progress"

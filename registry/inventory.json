@@ -34,14 +34,15 @@
     },
     {
       "archive": "terminal_widgets.tar",
-      "code_sha256": "4b9d9806fb629c86e5716cc3a7b1b36c979c00a280e8f4abedb166b916bc5f7f",
+      "code_sha256": "2c02e2da63a7a3be853260040b131228c9260ac7e66a479a666eb58c983a1717",
       "dependencies": {
-        "terminal_paint": "^0.2.0"
+        "terminal_paint": "^0.2.0",
+        "terminal_program": "^0.3.0"
       },
       "name": "terminal_widgets",
-      "sha256": "e837e817e9e1c777e71253525f42c99274ea494c0c4e6c308501f287cbeaac32",
-      "size": 119808,
-      "version": "0.2.0"
+      "sha256": "5ae0445756fc906bb8b1d2a1e02e8f4616186f9508ca180a02e58f8895a96b25",
+      "size": 129536,
+      "version": "0.3.0"
     }
   ],
   "format": 1

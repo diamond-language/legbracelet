@@ -43,6 +43,8 @@ module TerminalWidgets
       @interval = interval || 0.1
       @style = style || TerminalPaint::Style.new()
       @frame = 0
+      @id = TerminalWidgets.next_id()
+      @sequence = 0
     end
 
     ## Seconds each frame shows.
@@ -58,6 +60,41 @@ module TerminalWidgets
 
     ## The current frame, styled.
     def view() -> String = @style.render(@frames[@frame])
+
+    ## This spinner's id, which its ticks carry.
+    def id() -> Int = @id
+
+    ## Under the terminal_program runtime: starts the spinner and returns the command for its
+    ## first tick. Pass every message to `handle`, which turns the frame and asks for the next
+    ## tick. Starting again restarts the loop rather than running two.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## spinner = TerminalWidgets::Spinner.new(:line)
+    ## cmd = spinner.start_command()
+    ## tick = TerminalProgram::TickMsg.new(0.0, cmd.args()[1])
+    ## spinner.handle(tick).kind()   # => :tick
+    ## spinner.view()                # => "/"
+    ## ```
+    def start_command() -> TerminalProgram::Cmd
+      @sequence += 1
+      TerminalWidgets.tick_for(@id, @sequence, @interval)
+    end
+
+    ## Stops the tick loop; ticks already on their way are ignored.
+    def stop_ticking()
+      @sequence += 1
+      self
+    end
+
+    ## Takes a message from the runtime: this spinner's tick turns the frame and returns the
+    ## next tick; anything else returns nil.
+    def handle(msg)
+      return nil unless TerminalWidgets.tick_of?(msg, @id, @sequence)
+      self.tick()
+      TerminalWidgets.tick_for(@id, @sequence, @interval)
+    end
 
     ## The frame to show `seconds` after starting, styled.
     def at(seconds) -> String

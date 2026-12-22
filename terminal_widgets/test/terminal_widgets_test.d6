@@ -455,5 +455,83 @@ TerminalPaint.use_profile(:ansi)
 underlined = press(TerminalWidgets::List.new(["ab"], 20, 6).show_help(false).show_descriptions(false), ["/", "b", "enter"])
 check("matches underlined", true, underlined.view().include?("a\e[4;35mb\e[0m") || underlined.view().include?("\e[4"))
 TerminalPaint.use_profile(:none)
+
+# Ticks through the terminal_program runtime (#10).
+def tick_for(cmd) = TerminalProgram::TickMsg.new(0.0, cmd.args()[1])
+spinner = TerminalWidgets::Spinner.new(:line)
+first = spinner.start_command()
+check("spinner start", [:tick, 0.1], [first.kind(), first.args()[0]])
+following = spinner.handle(tick_for(first))
+check("spinner turns on its tick", "/", spinner.view())
+check("spinner asks for the next", :tick, following.kind())
+other = TerminalWidgets::Spinner.new(:line)
+check("other spinners ignore it", nil, other.handle(tick_for(first)))
+check("other spinner unchanged", "|", other.view())
+restarted = spinner.start_command()
+check("a restart drops the old loop", nil, spinner.handle(tick_for(following)))
+spinner.stop_ticking()
+check("stopped", nil, spinner.handle(tick_for(restarted)))
+check("not a tick", nil, spinner.handle(TerminalProgram::KeyMsg.new("x")))
+check("ids differ", true, spinner.id() != other.id())
+
+watch = TerminalWidgets::Stopwatch.new().ticks_every(0.5)
+started = watch.start_command(10.0)
+check("stopwatch start", [true, 0.5], [watch.running?(), started.args()[0]])
+check("stopwatch ticks while running", :tick, watch.handle(tick_for(started), 10.5).kind())
+check("stopwatch view on the same clock", "1.5s", watch.view(11.5))
+check("stopwatch key stops it", nil, watch.handle(TerminalProgram::KeyMsg.new("s"), 12.0))
+check("stopped stopwatch ignores old ticks", nil, watch.handle(tick_for(started), 12.5))
+check("stopwatch key starts it", :tick, watch.handle(TerminalProgram::KeyMsg.new("s"), 20.0).kind())
+check("stopwatch other keys", nil, watch.handle(TerminalProgram::KeyMsg.new("x"), 20.0))
+check("stopwatch stop command", nil, watch.stop_command(21.0))
+check("stopwatch kept its time", "3.0s", watch.view(99.0))
+
+timer = TerminalWidgets::Timer.new(1).ticks_every(0.4)
+started = timer.start_command(0.0)
+check("timer start", 0.4, started.args()[0])
+near = timer.handle(tick_for(started), 0.8)
+check("timer ticks sooner near the end", true, (near.args()[0] - 0.2).abs() < 0.0001)
+finished = timer.handle(tick_for(near), 1.0)
+check("timer times out", [:message, true, false], [finished.kind(), finished.args()[0] == TerminalWidgets::TimeoutMsg.new(timer.id()), timer.running?()])
+check("timer quiet after", nil, timer.handle(tick_for(near), 1.1))
+check("timer restart key", nil, timer.handle(TerminalProgram::KeyMsg.new("r"), 2.0))
+check("timer resume key", :tick, timer.handle(TerminalProgram::KeyMsg.new("s"), 2.0).kind())
+
+bar = TerminalWidgets::Progress.new(10, false)
+moving = bar.set_percent_command(1.0, 0.0)
+next_frame = bar.handle(tick_for(moving), 0.05)
+check("progress animates", [:tick, true], [next_frame.kind(), bar.percent() > 0.0 && bar.percent() < 1.0])
+check("progress arrives", nil, bar.handle(tick_for(next_frame), 3.0))
+check("progress view", "██████████", bar.view())
+check("progress increment", :tick, bar.increment_command(-0.5, 3.0).kind())
+
+# A countdown, a spinner and a progress bar in a real program.
+class Countdown
+  attr finished: Bool
+  attr frames: Int
+
+  def initialize()
+    @timer = TerminalWidgets::Timer.new(0.05).ticks_every(0.01)
+    @spinner = TerminalWidgets::Spinner.new(:line, nil, ["a", "b"], 0.01)
+    @finished = false
+    @frames = 0
+  end
+
+  def init() = TerminalProgram.batch([@timer.start_command(), @spinner.start_command()])
+
+  def update(msg)
+    if msg.is_a?(TerminalWidgets::TimeoutMsg)
+      @finished = true
+      return TerminalProgram.quit()
+    end
+    @frames += 1 if msg.is_a?(TerminalProgram::TickMsg)
+    TerminalProgram.batch([@timer.handle(msg), @spinner.handle(msg)])
+  end
+
+  def view() = "#{@spinner.view()} #{@timer.view(Time.monotonic())}"
+end
+ran = TerminalProgram::Program.new(Countdown.new(), {"input": nil, "output": TerminalProgram::Recorder.new(), "signals": false}).run()
+check("timer runs out under the runtime", true, ran.finished())
+check("ticks arrived", true, ran.frames() > 3)
 puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
 exit(STATS["failures"] == 0 ? 0 : 1)

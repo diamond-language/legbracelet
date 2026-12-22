@@ -1,0 +1,27 @@
+module TerminalWidgets
+  ## Sent by a `Timer` running under the terminal_program runtime when it reaches zero:
+  ## `id` is the timer's.
+  struct TimeoutMsg(id: Int)
+  end
+
+  # Ids for widgets that tick, so each knows its own ticks.
+  IDS = {"next" => 0}
+
+  def self.next_id() -> Int
+    IDS["next"] += 1
+    IDS["next"]
+  end
+
+  ## A tick command for widget `id`'s tick loop number `sequence`, `seconds` from now.
+  def self.tick_for(id: Int, sequence: Int, seconds) -> TerminalProgram::Cmd
+    TerminalProgram.tick(seconds, {"widget" => id, "sequence" => sequence})
+  end
+
+  ## Whether `msg` is a tick for widget `id`'s current loop, `sequence`. Ticks from a loop
+  ## that was stopped or restarted don't count, so a widget never runs two loops at once.
+  def self.tick_of?(msg, id: Int, sequence: Int) -> Bool
+    return false unless msg.is_a?(TerminalProgram::TickMsg)
+    tag = msg.tag()
+    tag.is_a?(Hash) && tag["widget"] == id && tag["sequence"] == sequence
+  end
+end

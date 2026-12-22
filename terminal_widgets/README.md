@@ -39,7 +39,7 @@ facet add terminal
 facet install
 ```
 
-This installs the cut, and terminal_paint with it; load it with `require_cut "terminal_widgets"`. Add
+This installs the cut, with terminal_paint and terminal_program; load it with `require_cut "terminal_widgets"`. Add
 terminal for `Terminal::Screen` and `Terminal::Keys`.
 
 ## A loop
@@ -73,6 +73,48 @@ Terminal::Screen.open() do |screen|
   end
 end
 ```
+
+## Under the terminal_program runtime
+
+In a [terminal_program](https://github.com/diamond-language/legbracelet/tree/main/terminal_program)
+model, hand each widget `msg.key()` from a `KeyMsg`. The widgets that change with time also tick through the
+runtime. `start_command` on a spinner, stopwatch or timer, and `set_percent_command` or `increment_command` on a
+progress bar, return the command for the first tick. Pass every message to their
+`handle(msg)`, which acts on the widget's own ticks and returns the next one. A timer that
+reaches zero stops and sends `TerminalWidgets::TimeoutMsg` with its `id`. The time-passed
+methods still work alongside, with `Time.monotonic()` as the clock.
+
+```ruby
+require_cut "terminal_widgets"
+
+class Tea
+  attr done: Bool
+
+  def initialize()
+    @timer = TerminalWidgets::Timer.new(0.02).ticks_every(0.01)
+    @done = false
+  end
+
+  def init() = @timer.start_command()
+
+  def update(msg)
+    if msg.is_a?(TerminalWidgets::TimeoutMsg)
+      @done = true
+      return TerminalProgram.quit()
+    end
+    @timer.handle(msg)
+  end
+
+  def view() = "Steeping: #{@timer.view(Time.monotonic())}"
+end
+
+options = {"input": nil, "output": TerminalProgram::Recorder.new()}
+TerminalProgram::Program.new(Tea.new(), options).run().done()   # => true
+```
+
+Each widget has an `id`, and each `start_command` begins a new tick loop: ticks from
+another widget, or from a loop that was stopped or restarted, are ignored, so starting
+twice never ticks twice as fast.
 
 ## The widgets
 
@@ -202,9 +244,8 @@ list.selected()     # => "two"
 
 ## Differences from Bubbles
 
-- There is no runtime: widgets take key names and return Strings, and your program owns
-  the loop. Time-based widgets (spinner, stopwatch, timer, cursors, the progress
-  animation, list status messages) take the time instead of sending messages.
+- Widgets take key names and return Strings, so any loop can drive them; under the
+  terminal_program runtime the time-based ones also tick through commands (see above).
 - List item delegates are any object with `height`, `spacing` and `render`.
 - Widgets are mutable objects, and setters return the widget to chain.
 - Mouse clicks go through `click(row)` with a row inside the widget, because widgets

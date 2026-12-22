@@ -37,6 +37,9 @@ module TerminalWidgets
       @started = nil
       @toggle = TerminalWidgets::Binding.new(["s"], "s", "start/stop")
       @reset = TerminalWidgets::Binding.new(["r"], "r", "reset")
+      @id = TerminalWidgets.next_id()
+      @sequence = 0
+      @interval = 0.1
     end
 
     def keys() -> Array = [@toggle, @reset]
@@ -77,6 +80,54 @@ module TerminalWidgets
     end
 
     def view(now) -> String = TerminalWidgets.duration(self.elapsed(now))
+
+    ## This stopwatch's id, which its ticks carry.
+    def id() -> Int = @id
+
+    ## How often it ticks under the runtime, in seconds (0.1, so tenths show).
+    def ticks_every(seconds)
+      @interval = seconds.to_f()
+      self
+    end
+
+    ## Under the terminal_program runtime: starts the stopwatch at `now` (`Time.monotonic()`)
+    ## and returns the command for its first tick. Pass every message to `handle`.
+    def start_command(now = nil) -> TerminalProgram::Cmd
+      self.start(now == nil ? Time.monotonic() : now)
+      @sequence += 1
+      TerminalWidgets.tick_for(@id, @sequence, @interval)
+    end
+
+    ## Stops it at `now` and ends its tick loop.
+    def stop_command(now = nil)
+      self.stop(now == nil ? Time.monotonic() : now)
+      @sequence += 1
+      nil
+    end
+
+    ## Takes a message from the runtime, at `now` (`Time.monotonic()`): its own tick asks for
+    ## the next while it runs, and a key it knows starts, stops or resets it, returning the
+    ## command to keep ticking when it's running. Views then use the same clock:
+    ## `view(Time.monotonic())`.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## watch = TerminalWidgets::Stopwatch.new()
+    ## cmd = watch.handle(TerminalProgram::KeyMsg.new("s"), 10.0)
+    ## watch.running?()   # => true
+    ## watch.handle(TerminalProgram::TickMsg.new(0.0, cmd.args()[1]), 10.1).kind()   # => :tick
+    ## ```
+    def handle(msg, now = nil)
+      now = Time.monotonic() if now == nil
+      if msg.is_a?(TerminalProgram::KeyMsg)
+        return nil unless self.update(msg.key(), now)
+        @sequence += 1
+        return self.running?() ? TerminalWidgets.tick_for(@id, @sequence, @interval) : nil
+      end
+      return nil unless TerminalWidgets.tick_of?(msg, @id, @sequence) && self.running?()
+      TerminalWidgets.tick_for(@id, @sequence, @interval)
+    end
   end
 
   ## A countdown from `seconds`: it shows the time left and is `done?` at zero. Pass the
@@ -96,6 +147,9 @@ module TerminalWidgets
       @watch = TerminalWidgets::Stopwatch.new()
       @toggle = TerminalWidgets::Binding.new(["s"], "s", "pause/resume")
       @reset = TerminalWidgets::Binding.new(["r"], "r", "restart")
+      @id = TerminalWidgets.next_id()
+      @sequence = 0
+      @interval = 0.1
     end
 
     def keys() -> Array = [@toggle, @reset]
@@ -134,5 +188,66 @@ module TerminalWidgets
     end
 
     def view(now) -> String = TerminalWidgets.duration(self.remaining(now))
+
+    ## This timer's id, which its ticks and its `TimeoutMsg` carry.
+    def id() -> Int = @id
+
+    ## How often it ticks under the runtime, in seconds (0.1).
+    def ticks_every(seconds)
+      @interval = seconds.to_f()
+      self
+    end
+
+    ## Under the terminal_program runtime: starts the timer at `now` (`Time.monotonic()`) and
+    ## returns the command for its first tick. Pass every message to `handle`; at zero it
+    ## stops and sends a `TerminalWidgets::TimeoutMsg`.
+    def start_command(now = nil) -> TerminalProgram::Cmd
+      now = Time.monotonic() if now == nil
+      self.start(now)
+      @sequence += 1
+      self.next_tick(now)
+    end
+
+    ## Stops it at `now` and ends its tick loop.
+    def stop_command(now = nil)
+      self.stop(now == nil ? Time.monotonic() : now)
+      @sequence += 1
+      nil
+    end
+
+    ## Takes a message from the runtime, at `now`: its own tick asks for the next, or at zero
+    ## stops the timer and returns the command that delivers its `TimeoutMsg`; a key it
+    ## knows pauses, resumes or restarts it.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## timer = TerminalWidgets::Timer.new(1)
+    ## cmd = timer.start_command(0.0)
+    ## done = timer.handle(TerminalProgram::TickMsg.new(0.0, cmd.args()[1]), 1.0)
+    ## done.args()[0] == TerminalWidgets::TimeoutMsg.new(timer.id())   # => true
+    ## timer.running?()   # => false
+    ## ```
+    def handle(msg, now = nil)
+      now = Time.monotonic() if now == nil
+      if msg.is_a?(TerminalProgram::KeyMsg)
+        return nil unless self.update(msg.key(), now)
+        @sequence += 1
+        return self.running?() ? self.next_tick(now) : nil
+      end
+      return nil unless TerminalWidgets.tick_of?(msg, @id, @sequence) && self.running?()
+      if self.done?(now)
+        self.stop(now)
+        @sequence += 1
+        return TerminalProgram.message(TerminalWidgets::TimeoutMsg.new(@id))
+      end
+      self.next_tick(now)
+    end
+
+    # The next tick: after the interval, or sooner when less than that is left.
+    def next_tick(now) -> TerminalProgram::Cmd
+      wait = [@interval, self.remaining(now)].min()
+      TerminalWidgets.tick_for(@id, @sequence, [wait, 0.0].max())
+    end
   end
 end
