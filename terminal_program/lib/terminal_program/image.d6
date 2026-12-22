@@ -1,0 +1,471 @@
+module TerminalProgram
+  ## The size of one character cell in pixels, for `request_cell_size()`. Sixel images use
+  ## it to come out the size asked for.
+  struct CellSizeMsg(width: Int, height: Int)
+  end
+
+  ## Asks the size of a character cell in pixels; a `CellSizeMsg` answers.
+  def self.request_cell_size() -> TerminalProgram::Cmd = TerminalProgram.raw("\e[16t")
+
+  ## Sends a desktop notification through the terminal. `title` is optional; `id` names it,
+  ## so a Kitty terminal reports a click with a `NotificationClickedMsg`; `urgency` is
+  ## `:low`, `:normal` or `:critical`; with `unfocused_only` it shows only while the
+  ## terminal isn't focused. `protocol` is `:kitty` (OSC 99, all of these), `:osc777`
+  ## (title and body) or `:osc9` (body alone, the title in front), or nil to pick by the
+  ## terminal (see `notification_protocol`).
+  ##
+  ## ```ruby
+  ## require_cut "terminal_program"
+  ##
+  ## TerminalProgram.notify("Build passed", "CI", nil, nil, false, :osc777).args()[0]   # => "\x1b]777;notify;CI;Build passed\x07"
+  ## ```
+  def self.notify(body: String, title = nil, id = nil, urgency = nil, unfocused_only: Bool = false, protocol = nil) -> TerminalProgram::Cmd
+    chosen = protocol || TerminalProgram.notification_protocol()
+    TerminalProgram.raw(TerminalProgram.notification(body, title, id, urgency, unfocused_only, chosen))
+  end
+
+  ## The escape sequence `notify` sends.
+  def self.notification(body: String, title, id, urgency, unfocused_only: Bool, protocol: Symbol) -> String
+    case protocol
+    when :osc9
+      text = title == nil ? body : "#{title}: #{body}"
+      "\e]9;#{text.gsub(Regexp.new("[\\x00-\\x1f\\x7f]"), " ")}\a"
+    when :osc777
+      safe_title = (title || "").gsub(Regexp.new("[\\x00-\\x1f\\x7f;]"), " ")
+      "\e]777;notify;#{safe_title};#{body.gsub(Regexp.new("[\\x00-\\x1f\\x7f]"), " ")}\a"
+    when :kitty
+      name = id == nil ? "d6" : id.to_s().gsub(Regexp.new("[^A-Za-z0-9_+.\\-]"), "")
+      options = "i=#{name}"
+      options = options + ":u=#{{:low => 0, :normal => 1, :critical => 2}[urgency]}" if urgency != nil
+      options = options + ":o=unfocused" if unfocused_only
+      options = options + ":a=focus,report" if id != nil
+      out = ""
+      if title != nil
+        out = out + "\e]99;#{options}:d=0:e=1:p=title;#{Base64.encode(title)}\e\\"
+      end
+      out + "\e]99;#{options}:d=1:e=1:p=body;#{Base64.encode(body)}\e\\"
+    else
+      raise ArgumentError.new("protocol is :kitty, :osc777 or :osc9")
+    end
+  end
+
+  ## The notification protocol the terminal speaks, by its environment: `:kitty` in Kitty,
+  ## `:osc777` in foot, Ghostty, WezTerm and rxvt, `:osc9` elsewhere (iTerm2, Windows
+  ## Terminal and others).
+  def self.notification_protocol() -> Symbol
+    term = ENV["TERM"] || ""
+    program = ENV["TERM_PROGRAM"] || ""
+    return :kitty if ENV["KITTY_WINDOW_ID"] != nil || term == "xterm-kitty"
+    return :osc777 if term.start_with?("foot") || term.start_with?("rxvt") || program == "ghostty" || program == "WezTerm"
+    :osc9
+  end
+
+  ## An image as RGBA pixels, drawn in the terminal with the Kitty graphics protocol, iTerm2's
+  ## inline images or Sixel, or as half-block characters where none of them work. Read one
+  ## from a PNG, or make one from pixels.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_program"
+  ##
+  ## red = [255, 0, 0, 255]
+  ## image = TerminalProgram::Image.new(2, 2, red + red + red + red)
+  ## TerminalProgram::Image.from_png(image.to_png()).pixel(1, 1)   # => [255, 0, 0, 255]
+  ## ```
+  class Image
+    attr width: Int
+    attr height: Int
+    attr pixels: Array
+
+    SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10].pack("C*")
+    # Adam7's passes: first column, first row, column step, row step.
+    ADAM7 = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+
+    ## An image `width` by `height` pixels: `pixels` holds 4 numbers (red, green, blue,
+    ## alpha, 0 to 255) per pixel, row by row from the top left. nil makes it transparent.
+    def initialize(width: Int, height: Int, pixels = nil)
+      raise ArgumentError.new("an image needs a positive width and height") if width < 1 || height < 1
+      pixels = Array.new(width * height * 4, 0) if pixels == nil
+      raise ArgumentError.new("pixels needs #{width * height * 4} numbers, not #{pixels.length()}") if pixels.length() != width * height * 4
+      @width = width
+      @height = height
+      @pixels = pixels
+    end
+
+    ## The image in the PNG file at `path`.
+    def self.from_file(path: String) -> TerminalProgram::Image = TerminalProgram::Image.from_png(File.read(path))
+
+    ## An image from PNG bytes: any color type and bit depth, interlaced or not, with
+    ## transparency. Raises `ArgumentError` for data that isn't a PNG it can read.
+    def self.from_png(data: String) -> TerminalProgram::Image
+      raise ArgumentError.new("not a PNG") unless data.byteslice(0, 8) == SIGNATURE
+      position = 8
+      header = nil
+      palette = nil
+      transparency = nil
+      compressed = StringBuilder.new()
+      while position + 8 <= data.bytesize()
+        length = TerminalProgram::Image.u32(data, position)
+        type = data.byteslice(position + 4, 4)
+        body = data.byteslice(position + 8, length)
+        position += 12 + length
+        if type == "IHDR"
+          header = body.unpack("C*")
+        elsif type == "PLTE"
+          palette = body.unpack("C*")
+        elsif type == "tRNS"
+          transparency = body.unpack("C*")
+        elsif type == "IDAT"
+          compressed.append(body)
+        elsif type == "IEND"
+          break
+        end
+      end
+      raise ArgumentError.new("a PNG without a header") if header == nil
+      width = TerminalProgram::Image.bytes_u32(header, 0)
+      height = TerminalProgram::Image.bytes_u32(header, 4)
+      depth = header[8]
+      color = header[9]
+      channels = {0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4}[color]
+      raise ArgumentError.new("unknown PNG color type #{color}") if channels == nil
+      raise ArgumentError.new("a palette PNG without a palette") if color == 3 && palette == nil
+      bits = channels * depth
+      step = [bits / 8, 1].max()
+      passes = header[12] == 1 ? ADAM7 : [[0, 0, 1, 1]]
+      limit = height * (width * 8 + 1) + 1024
+      raw = Zlib.inflate(compressed.to_s(), limit)
+      pixels = Array.new(width * height * 4, 0)
+      offset = 0
+      passes.each() do |pass|
+        across = (width - pass[0] + pass[2] - 1) / pass[2]
+        down = (height - pass[1] + pass[3] - 1) / pass[3]
+        next if across <= 0 || down <= 0
+        row_bytes = (across * bits + 7) / 8
+        previous = Array.new(row_bytes, 0)
+        (0...down).each() do |row|
+          filter = raw.getbyte(offset)
+          line = raw.byteslice(offset + 1, row_bytes).unpack("C*")
+          offset += row_bytes + 1
+          TerminalProgram::Image.unfilter(line, previous, step, filter)
+          y = pass[1] + row * pass[3]
+          (0...across).each() do |column|
+            x = pass[0] + column * pass[2]
+            rgba = TerminalProgram::Image.decode_pixel(line, column, depth, color, channels, palette, transparency)
+            at = (y * width + x) * 4
+            pixels[at] = rgba[0]
+            pixels[at + 1] = rgba[1]
+            pixels[at + 2] = rgba[2]
+            pixels[at + 3] = rgba[3]
+          end
+          previous = line
+        end
+      end
+      TerminalProgram::Image.new(width, height, pixels)
+    end
+
+    def self.u32(data: String, at: Int) -> Int = TerminalProgram::Image.bytes_u32(data.byteslice(at, 4).unpack("C*"), 0)
+
+    def self.bytes_u32(bytes: Array, at: Int) -> Int
+      (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]
+    end
+
+    # Undoes a PNG row filter in place: `step` is the bytes per whole pixel.
+    def self.unfilter(line: Array, previous: Array, step: Int, filter: Int)
+      return nil if filter == 0
+      (0...line.length()).each() do |index|
+        left = index >= step ? line[index - step] : 0
+        up = previous[index]
+        corner = index >= step ? previous[index - step] : 0
+        predicted = case filter
+                    when 1 then left
+                    when 2 then up
+                    when 3 then (left + up) / 2
+                    when 4 then TerminalProgram::Image.paeth(left, up, corner)
+                    else raise ArgumentError.new("unknown PNG filter #{filter}")
+                    end
+        line[index] = (line[index] + predicted) & 255
+      end
+    end
+
+    def self.paeth(left: Int, up: Int, corner: Int) -> Int
+      estimate = left + up - corner
+      to_left = (estimate - left).abs()
+      to_up = (estimate - up).abs()
+      to_corner = (estimate - corner).abs()
+      return left if to_left <= to_up && to_left <= to_corner
+      to_up <= to_corner ? up : corner
+    end
+
+    # Sample `index` of a row of `depth`-bit samples, unscaled.
+    def self.sample(line: Array, index: Int, depth: Int) -> Int
+      return line[index] if depth == 8
+      return line[index * 2] if depth == 16
+      per_byte = 8 / depth
+      byte = line[index / per_byte]
+      shift = 8 - depth * (index % per_byte + 1)
+      (byte >> shift) & ((1 << depth) - 1)
+    end
+
+    # The RGBA of pixel `column` in an unfiltered row.
+    def self.decode_pixel(line: Array, column: Int, depth: Int, color: Int, channels: Int, palette, transparency) -> Array
+      first = column * channels
+      values = (0...channels).map() do |offset| TerminalProgram::Image.sample(line, first + offset, depth) end
+      if color == 3
+        index = values[0]
+        alpha = transparency != nil && index < transparency.length() ? transparency[index] : 255
+        return [palette[index * 3], palette[index * 3 + 1], palette[index * 3 + 2], alpha]
+      end
+      case color
+      when 0
+        gray = depth == 16 ? values[0] : values[0] * 255 / ((1 << depth) - 1)
+        clear = transparency != nil && transparency.length() >= 2 && TerminalProgram::Image.raw_u16(transparency, 0, depth) == values[0]
+        [gray, gray, gray, clear ? 0 : 255]
+      when 2
+        clear = transparency != nil && transparency.length() >= 6 &&
+                TerminalProgram::Image.raw_u16(transparency, 0, depth) == values[0] &&
+                TerminalProgram::Image.raw_u16(transparency, 2, depth) == values[1] &&
+                TerminalProgram::Image.raw_u16(transparency, 4, depth) == values[2]
+        [values[0], values[1], values[2], clear ? 0 : 255]
+      when 4
+        gray = depth == 16 ? values[0] : values[0] * 255 / ((1 << depth) - 1)
+        [gray, gray, gray, values[1]]
+      else
+        [values[0], values[1], values[2], values[3]]
+      end
+    end
+
+    # A tRNS 16-bit value, cut to the high byte for 16-bit images as the samples are.
+    def self.raw_u16(bytes: Array, at: Int, depth: Int) -> Int
+      depth == 16 ? bytes[at] : (bytes[at] << 8) | bytes[at + 1]
+    end
+
+    ## The pixel at column `x` and row `y` as `[red, green, blue, alpha]`.
+    def pixel(x: Int, y: Int) -> Array
+      at = (y * @width + x) * 4
+      [@pixels[at], @pixels[at + 1], @pixels[at + 2], @pixels[at + 3]]
+    end
+
+    ## The image as PNG bytes, 8-bit RGBA.
+    def to_png() -> String
+      rows = []
+      stride = @width * 4
+      (0...@height).each() do |y|
+        rows.push(0)
+        @pixels.slice(y * stride, stride).each() do |value| rows.push(value) end
+      end
+      header = [@width].pack("N") + [@height].pack("N") + [8, 6, 0, 0, 0].pack("C*")
+      SIGNATURE + TerminalProgram::Image.chunk("IHDR", header) +
+        TerminalProgram::Image.chunk("IDAT", Zlib.deflate(rows.pack("C*"))) + TerminalProgram::Image.chunk("IEND", "")
+    end
+
+    def self.chunk(type: String, body: String) -> String
+      [body.bytesize()].pack("N") + type + body + [TerminalProgram::Image.crc32(type + body)].pack("N")
+    end
+
+    CRC_TABLE = (0...256).map() do |value|
+      crc = value
+      8.times() do
+        crc = (crc & 1) == 1 ? 3988292384 ^ (crc >> 1) : crc >> 1
+      end
+      crc
+    end
+
+    ## The CRC-32 of `data`, as PNG and zlib's gzip use it.
+    def self.crc32(data: String) -> Int
+      crc = 4294967295
+      data.unpack("C*").each() do |byte|
+        crc = CRC_TABLE[(crc ^ byte) & 255] ^ (crc >> 8)
+      end
+      crc ^ 4294967295
+    end
+
+    ## The image scaled to `width` by `height` pixels: each new pixel averages the pixels it
+    ## covers when shrinking, and repeats the nearest when growing.
+    def resize(width: Int, height: Int) -> TerminalProgram::Image
+      return self if width == @width && height == @height
+      out = Array.new(width * height * 4, 0)
+      (0...height).each() do |y|
+        top = y * @height / height
+        bottom = [((y + 1) * @height + height - 1) / height, top + 1].max()
+        (0...width).each() do |x|
+          left = x * @width / width
+          right = [((x + 1) * @width + width - 1) / width, left + 1].max()
+          sums = [0, 0, 0, 0]
+          count = 0
+          (top...bottom).each() do |source_y|
+            (left...right).each() do |source_x|
+              at = (source_y * @width + source_x) * 4
+              alpha = @pixels[at + 3]
+              # Colors weigh by alpha, so transparent pixels don't darken the edges.
+              sums[0] += @pixels[at] * alpha
+              sums[1] += @pixels[at + 1] * alpha
+              sums[2] += @pixels[at + 2] * alpha
+              sums[3] += alpha
+              count += 1
+            end
+          end
+          at = (y * width + x) * 4
+          if sums[3] > 0
+            out[at] = sums[0] / sums[3]
+            out[at + 1] = sums[1] / sums[3]
+            out[at + 2] = sums[2] / sums[3]
+          end
+          out[at + 3] = sums[3] / count
+        end
+      end
+      TerminalProgram::Image.new(width, height, out)
+    end
+
+    ## How many rows `columns` cells wide keeps the image's shape, for cells twice as tall
+    ## as wide.
+    def rows_for(columns: Int) -> Int = [(@height * columns + @width - 1) / (@width * 2), 1].max()
+
+    ## The image as `rows` lines of `columns` half-block characters, two pixels to a cell,
+    ## colored for `TerminalPaint.profile`. Put them in a view anywhere text goes.
+    def half_blocks(columns: Int, rows: Int) -> Array[String]
+      scaled = self.resize(columns, rows * 2)
+      (0...rows).map() do |row|
+        line = StringBuilder.new()
+        (0...columns).each() do |x|
+          top = scaled.pixel(x, row * 2)
+          bottom = scaled.pixel(x, row * 2 + 1)
+          if top[3] < 128 && bottom[3] < 128
+            line.append(" ")
+          elsif top[3] < 128
+            line.append(TerminalPaint::Style.new().foreground(TerminalProgram::Image.hex(bottom)).render("▄"))
+          elsif bottom[3] < 128
+            line.append(TerminalPaint::Style.new().foreground(TerminalProgram::Image.hex(top)).render("▀"))
+          else
+            style = TerminalPaint::Style.new().foreground(TerminalProgram::Image.hex(top)).background(TerminalProgram::Image.hex(bottom))
+            line.append(style.render("▀"))
+          end
+        end
+        line.to_s()
+      end
+    end
+
+    def self.hex(rgba: Array) -> String = "#%02x%02x%02x" % [rgba[0], rgba[1], rgba[2]]
+
+    ## The Kitty graphics sequence that sends the image as image `id` (1 to 4294967295)
+    ## without showing it. `kitty_place` shows it.
+    def kitty_transmit(id: Int) -> String
+      data = Base64.encode(Zlib.deflate(@pixels.pack("C*")))
+      out = StringBuilder.new()
+      index = 0
+      first = true
+      while index < data.length()
+        piece = data.slice(index, 4096)
+        index += 4096
+        more = index < data.length() ? 1 : 0
+        if first
+          out.append("\e_Ga=t,f=32,o=z,s=#{@width},v=#{@height},i=#{id},q=2,m=#{more};#{piece}\e\\")
+          first = false
+        else
+          out.append("\e_Gm=#{more};#{piece}\e\\")
+        end
+      end
+      out.to_s()
+    end
+
+    ## The Kitty sequence that shows image `id` at the cursor, `columns` by `rows` cells,
+    ## leaving the cursor where it was.
+    def self.kitty_place(id: Int, columns: Int, rows: Int) -> String = "\e_Ga=p,i=#{id},p=1,c=#{columns},r=#{rows},C=1,q=2\e\\"
+
+    ## The Kitty sequence that deletes image `id` and where it's shown.
+    def self.kitty_delete(id: Int) -> String = "\e_Ga=d,d=I,i=#{id},q=2\e\\"
+
+    ## The iTerm2 inline image sequence that shows the image at the cursor, `columns` by
+    ## `rows` cells.
+    def iterm(columns: Int, rows: Int) -> String
+      png = self.to_png()
+      "\e]1337;File=inline=1;size=#{png.bytesize()};width=#{columns};height=#{rows};preserveAspectRatio=0:#{Base64.encode(png)}\a"
+    end
+
+    ## The Sixel sequence that shows the image at the cursor, `columns` by `rows` cells of
+    ## `cell_width` by `cell_height` pixels (see `request_cell_size`), in 216 colors.
+    def sixel(columns: Int, rows: Int, cell_width: Int = 10, cell_height: Int = 20) -> String
+      width = columns * cell_width
+      height = rows * cell_height
+      scaled = self.resize(width, height)
+      out = StringBuilder.new()
+      out.append("\eP0;1;0q\"1;1;#{width};#{height}")
+      used = {}
+      bands = (height + 5) / 6
+      lines = []
+      (0...bands).each() do |band|
+        rows_by_color = {}
+        (0...6).each() do |offset|
+          y = band * 6 + offset
+          next if y >= height
+          (0...width).each() do |x|
+            at = (y * width + x) * 4
+            next if scaled.pixels()[at + 3] < 128
+            color = TerminalProgram::Image.cube(scaled.pixels()[at], scaled.pixels()[at + 1], scaled.pixels()[at + 2])
+            rows_by_color[color] = Array.new(width, 0) unless rows_by_color.key?(color)
+            rows_by_color[color][x] = rows_by_color[color][x] | (1 << offset)
+          end
+        end
+        line = StringBuilder.new()
+        rows_by_color.keys().sort().each() do |color|
+          used[color] = true
+          line.append("##{color}")
+          line.append(TerminalProgram::Image.sixel_runs(rows_by_color[color]))
+          line.append("$")
+        end
+        lines.push(line.to_s())
+      end
+      used.keys().sort().each() do |color|
+        red = color / 36
+        green = (color / 6) % 6
+        blue = color % 6
+        out.append("##{color};2;#{red * 20};#{green * 20};#{blue * 20}")
+      end
+      out.append(lines.join("-"))
+      out.append("\e\\")
+      out.to_s()
+    end
+
+    # The index in a 6x6x6 color cube.
+    def self.cube(red: Int, green: Int, blue: Int) -> Int
+      ((red * 5 + 127) / 255) * 36 + ((green * 5 + 127) / 255) * 6 + (blue * 5 + 127) / 255
+    end
+
+    # A row of sixel bit patterns, run-length encoded.
+    def self.sixel_runs(bits: Array) -> String
+      out = StringBuilder.new()
+      index = 0
+      while index < bits.length()
+        value = bits[index]
+        run = 1
+        run += 1 while index + run < bits.length() && bits[index + run] == value
+        char = (63 + value).chr()
+        out.append(run > 3 ? "!#{run}#{char}" : char * run)
+        index += run
+      end
+      out.to_s()
+    end
+
+    ## The image protocol the terminal speaks, by its environment: `:kitty` in Kitty and
+    ## Ghostty, `:iterm` in iTerm2 and WezTerm, `:sixel` in foot, mlterm and terminals whose
+    ## TERM says so, and `:half_blocks` elsewhere. A `DeviceAttributesMsg` with `sixel?` is
+    ## a surer sign of Sixel.
+    def self.protocol() -> Symbol
+      term = ENV["TERM"] || ""
+      program = ENV["TERM_PROGRAM"] || ""
+      return :kitty if ENV["KITTY_WINDOW_ID"] != nil || term == "xterm-kitty" || program == "ghostty"
+      return :iterm if program == "iTerm.app" || program == "WezTerm"
+      return :sixel if term.start_with?("foot") || term.start_with?("mlterm") || term.include?("sixel")
+      :half_blocks
+    end
+  end
+
+  ## Shows `image` over the view at column `x` and row `y`, `columns` by `rows` cells, as
+  ## image `id`; showing another with the same `id` replaces it. `protocol` is `:kitty`,
+  ## `:iterm`, `:sixel` or `:half_blocks`, or nil for `Image.protocol`. The program draws it
+  ## again whenever the lines under it change.
+  def self.show_image(image: TerminalProgram::Image, x: Int, y: Int, columns: Int, rows: Int, id: Int = 1, protocol = nil) -> TerminalProgram::Cmd
+    TerminalProgram::Cmd.new(:image, [image, x, y, columns, rows, id, protocol || TerminalProgram::Image.protocol()])
+  end
+
+  ## Takes image `id` off the screen.
+  def self.hide_image(id: Int = 1) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:hide_image, [id])
+end

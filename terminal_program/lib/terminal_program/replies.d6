@@ -315,6 +315,10 @@ module TerminalProgram
       if final == "u" && parameters.start_with?("?")
         return [TerminalProgram::KeyboardEnhancementsMsg.new(parameters.slice(1, parameters.length() - 1).to_i())]
       end
+      if final == "t" && parameters.match?(Regexp.new("^6;[0-9]+;[0-9]+$"))
+        parts = parameters.split(";")
+        return [TerminalProgram::CellSizeMsg.new(parts[2].to_i(), parts[1].to_i())]
+      end
       if final == "c" && parameters.start_with?("?")
         numbers = parameters.slice(1, parameters.length() - 1).split(";").map() do |part| part.to_i() end
         return [TerminalProgram::DeviceAttributesMsg.new(numbers)]

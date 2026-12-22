@@ -376,4 +376,5 @@ end
 
 require "./terminal_program/renderer"
 require "./terminal_program/replies"
+require "./terminal_program/image"
 require "./terminal_program/program"

@@ -332,6 +332,7 @@ module TerminalProgram
     end
 
     def update(msg)
+      @renderer.cell_size(msg.width(), msg.height()) if msg.is_a?(TerminalProgram::CellSizeMsg) && @renderer != nil
       result = @model.update(msg)
       cmd = result
       if result.is_a?(Array)
@@ -410,6 +411,12 @@ module TerminalProgram
         self.write("\e[<u") if @keyboard > 0
         @keyboard = args[0]
         self.write("\e[>#{@keyboard}u") if @keyboard > 0
+      when :image
+        @renderer.show_image(args[5], args[0], args[1], args[2], args[3], args[4], args[6]) if @renderer != nil
+        @dirty = true
+      when :hide_image
+        @renderer.hide_image(args[0]) if @renderer != nil
+        @dirty = true
       when :raw
         self.write(args[0])
       else

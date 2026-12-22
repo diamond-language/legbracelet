@@ -71,6 +71,9 @@ module TerminalProgram
       @cursor_shown = false
       @cursor_style = nil
       @cursor_color = nil
+      # Images shown over the view, by id, and the cell size Sixel images scale to.
+      @images = {}
+      @cell = [10, 20]
     end
 
     ## How many lines the last draw left on screen.
@@ -98,10 +101,12 @@ module TerminalProgram
           @rendered = 0
         end
       end
+      rewritten = []
       lines.each_with_index() do |line, index|
         out.append("\r\n") if index > 0
         next if index < @rendered && index < @last.length() && @last[index] == line
         out.append(line + "\e[K")
+        rewritten.push(index)
       end
       if lines.length() < @rendered
         # Erase the rows the last view had below this one, then step back up to the last line.
@@ -110,8 +115,85 @@ module TerminalProgram
       @last = lines
       @rendered = lines.length()
       @cursor_row = nil
+      self.draw_images(out, rewritten, width, height)
       self.place_cursor(out, cursor, width)
       self.write(out.to_s())
+    end
+
+    ## The size of a cell in pixels, `[width, height]`, for Sixel images shown after this.
+    def cell_size(width: Int, height: Int)
+      @cell = [width, height]
+    end
+
+    ## Shows `image` over the view at column `x` and row `y`, `columns` by `rows` cells, as
+    ## image `id`, in `protocol` (`:kitty`, `:iterm`, `:sixel` or `:half_blocks`). It's drawn
+    ## with the next draw, and again whenever the lines under it are rewritten.
+    def show_image(id: Int, image: TerminalProgram::Image, x: Int, y: Int, columns: Int, rows: Int, protocol: Symbol)
+      self.hide_image(id) if @images.key?(id)
+      shown = case protocol
+              when :kitty
+                self.write(image.kitty_transmit(id))
+                TerminalProgram::Image.kitty_place(id, columns, rows)
+              when :iterm then image.iterm(columns, rows)
+              when :sixel then image.sixel(columns, rows, @cell[0], @cell[1])
+              when :half_blocks then image.half_blocks(columns, rows)
+              else raise ArgumentError.new("protocol is :kitty, :iterm, :sixel or :half_blocks")
+              end
+      @images[id] = {"x": x, "y": y, "columns": columns, "rows": rows, "protocol": protocol, "shown": shown, "drawn": false}
+    end
+
+    ## Takes image `id` off the screen: Kitty deletes it, and for the others the lines under
+    ## it are drawn again.
+    def hide_image(id: Int)
+      entry = @images[id]
+      return nil if entry == nil
+      @images.delete(id)
+      if entry["protocol"] == :kitty
+        self.write(TerminalProgram::Image.kitty_delete(id))
+      else
+        @last = []
+      end
+    end
+
+    # Draws each image not drawn yet, or whose rows were just rewritten, keeping the cursor
+    # where it was.
+    def draw_images(out: StringBuilder, rewritten: Array, width: Int, height: Int)
+      limit = @alt ? height : @rendered
+      @images.each() do |id, entry|
+        y = entry["y"]
+        x = entry["x"]
+        next if y >= limit || x >= width
+        touched = rewritten.any?() do |row| row >= y && row < y + entry["rows"] end
+        next if entry["drawn"] && !touched
+        entry["drawn"] = true
+        out.append("\e7")
+        if @alt
+          out.append("\e[#{y + 1};#{x + 1}H")
+        else
+          up = @rendered - 1 - y
+          out.append("\e[#{up}A") if up > 0
+          out.append("\r")
+          out.append("\e[#{x}C") if x > 0
+        end
+        if entry["protocol"] == :half_blocks
+          rows = entry["shown"].take([entry["rows"], limit - y].min())
+          rows.each_with_index() do |line, index|
+            if index > 0
+              out.append("\e[1B\r")
+              out.append("\e[#{x}C") if x > 0
+            end
+            out.append(TerminalPaint.truncate(line, width - x))
+          end
+        else
+          out.append(entry["shown"])
+        end
+        out.append("\e8")
+      end
+    end
+
+    # Every image is drawn again with the next draw.
+    def redraw_images()
+      @images.each() do |id, entry| entry["drawn"] = false end
     end
 
     def place_cursor(out: StringBuilder, cursor, width: Int)
@@ -146,11 +228,13 @@ module TerminalProgram
     ## when something else drew over the view).
     def repaint()
       @last = []
+      self.redraw_images()
     end
 
     ## Clears the screen; the next draw starts at the top.
     def clear()
       self.write("\e[2J\e[H")
+      self.redraw_images()
       @last = []
       @rendered = 0
       @cursor_row = nil
@@ -173,6 +257,7 @@ module TerminalProgram
         @cursor_row = @saved[2]
       end
       @alt = on
+      self.redraw_images()
     end
 
     ## Whether the alternate screen is on.
