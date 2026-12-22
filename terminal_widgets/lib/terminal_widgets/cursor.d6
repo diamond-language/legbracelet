@@ -1,0 +1,118 @@
+module TerminalWidgets
+  ## The cursor that text fields draw: blinking, steady or hidden. A blinking cursor goes by
+  ## the time you give it with `at(seconds)` (any clock, such as `Time.monotonic()`), so a
+  ## loop that redraws a few times a second makes it blink, and a test can give it any time.
+  ## Typing shows it steady again for a moment, as in most editors.
+  ##
+  ## `TextInput`, `TextArea` and the `List` filter each have one, as `caret()`.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_widgets"
+  ##
+  ## caret = TerminalWidgets::Cursor.new().blink_speed(0.5)
+  ## caret.at(0.2).visible?()   # => true
+  ## caret.at(0.7).visible?()   # => false
+  ## caret.mode(:static).at(0.7).visible?()   # => true
+  ## ```
+  class Cursor
+    MODES = [:blink, :static, :hide]
+
+    def initialize()
+      @mode = :blink
+      @speed = 0.53
+      @now = 0.0
+      @since = 0.0
+      @style = TerminalPaint::Style.new().reverse()
+      @text_style = TerminalPaint::Style.new()
+    end
+
+    ## `:blink` (the default), `:static` (always shown) or `:hide` (never shown).
+    def mode(kind: Symbol)
+      raise ArgumentError.new("a cursor mode is :blink, :static or :hide") unless MODES.include?(kind)
+      @mode = kind
+      self
+    end
+
+    def get_mode() -> Symbol = @mode
+
+    ## Seconds the cursor stays on, then off, while blinking (0.53 by default).
+    def blink_speed(seconds)
+      @speed = [seconds.to_f(), 0.01].max()
+      self
+    end
+
+    ## How the character under the cursor looks while it shows (reverse video by default),
+    ## and while it doesn't.
+    def style(style: TerminalPaint::Style)
+      @style = style
+      self
+    end
+
+    def text_style(style: TerminalPaint::Style)
+      @text_style = style
+      self
+    end
+
+    def get_style() -> TerminalPaint::Style = @style
+
+    ## The time now, in seconds on any clock that only goes forward.
+    def at(seconds)
+      @now = seconds.to_f()
+      self
+    end
+
+    ## Shows the cursor steady from now, so it doesn't blink out while you type.
+    def reset()
+      @since = @now
+      self
+    end
+
+    def visible?() -> Bool
+      return false if @mode == :hide
+      return true if @mode == :static
+      ((@now - @since) / @speed).floor() % 2 == 0
+    end
+
+    ## Seconds until a blinking cursor next turns on or off, for a loop that sleeps until a
+    ## redraw is needed; nil when it doesn't blink.
+    def next_change()
+      return nil unless @mode == :blink
+      @speed - (@now - @since) % @speed
+    end
+
+    ## `char` drawn as the cursor: in the cursor style while it shows, in the text style
+    ## while it doesn't.
+    def view(char: String) -> String = self.visible?() ? @style.render(char) : @text_style.render(char)
+  end
+
+  # Where a word starts at or before `position` in `chars` (an Array of characters): back
+  # over spaces, then over the word.
+  def self.word_start(chars: Array, position: Int) -> Int
+    start = position
+    start -= 1 while start > 0 && chars[start - 1] == " "
+    start -= 1 while start > 0 && chars[start - 1] != " "
+    start
+  end
+
+  # Where a word ends at or after `position`: forward over spaces, then over the word.
+  def self.word_end(chars: Array, position: Int) -> Int
+    stop = position
+    stop += 1 while stop < chars.length() && chars[stop] == " "
+    stop += 1 while stop < chars.length() && chars[stop] != " "
+    stop
+  end
+
+  ## The text of a paste, or nil for any other key. `Terminal::Keys` reports text pasted
+  ## into a terminal with bracketed paste on as one key, `"paste:"` and the text, which the
+  ## text fields insert whole.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_widgets"
+  ##
+  ## TerminalWidgets.pasted("paste:hello")   # => "hello"
+  ## TerminalWidgets.pasted("h")             # => nil
+  ## ```
+  def self.pasted(key: String) -> String | Nil
+    key.start_with?("paste:") ? key.slice(6, key.length() - 6) : nil
+  end
+end

@@ -25,7 +25,14 @@ module TerminalWidgets
       @echo = :normal
       @mask = "•"
       @focused = true
-      @cursor_style = TerminalPaint::Style.new().reverse()
+      @cursor = TerminalWidgets::Cursor.new()
+      @suggestions = []
+      @suggestion_index = 0
+      @show_suggestions = false
+      @suggestion_style = TerminalPaint::Style.new().faint()
+      @validator = nil
+      @refuse = false
+      @error = nil
       @text_style = TerminalPaint::Style.new()
       @placeholder_style = TerminalPaint::Style.new().faint()
       @prompt_style = TerminalPaint::Style.new()
@@ -85,7 +92,7 @@ module TerminalWidgets
       @prompt_style = prompt
       @text_style = text
       @placeholder_style = placeholder
-      @cursor_style = cursor
+      @cursor.style(cursor)
       self
     end
 
@@ -100,19 +107,132 @@ module TerminalWidgets
       self
     end
 
+    ## Words to complete the text with. While the text is the start of one (ignoring case),
+    ## the rest of it shows faint after the cursor; tab, or right at the end, takes it, and
+    ## `ctrl-n` and `ctrl-p` (or down and up) go through the others that match. Turn it on
+    ## with `show_suggestions`.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## command = TerminalWidgets::TextInput.new("").suggestions(["deploy", "describe"]).show_suggestions()
+    ## "de".each_char() do |key| command.update(key) end
+    ## command.current_suggestion()   # => "deploy"
+    ## command.update("ctrl-n")
+    ## command.update("tab")
+    ## command.value()                # => "describe"
+    ## ```
+    def suggestions(words: Array)
+      @suggestions = words.map() do |word| word.to_s() end
+      @suggestion_index = 0
+      self
+    end
+
+    def show_suggestions(on: Bool = true)
+      @show_suggestions = on
+      self
+    end
+
+    ## The suggestions that start with the text, ignoring case; none while it's empty.
+    def matching_suggestions() -> Array
+      return [] unless @show_suggestions && !@chars.empty?()
+      typed = self.value().downcase()
+      @suggestions.select() do |word| word.downcase().start_with?(typed) && word.length() > typed.length() end
+    end
+
+    ## The suggestion showing now, or nil.
+    def current_suggestion() -> String | Nil
+      matches = self.matching_suggestions()
+      matches.empty?() ? nil : matches[@suggestion_index % matches.length()]
+    end
+
+    ## Checks the text after every change: `callable` takes the text and returns an error
+    ## message, or nil when it's fine. `error()` gives the message. With `refuse` true, a
+    ## change that would make the text invalid is undone, and `error()` says why.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## def digits_only(text: String) = text.match?(Regexp.new("^[0-9]*$")) ? nil : "digits only"
+    ## port = TerminalWidgets::TextInput.new("Port: ").validate(digits_only, true)
+    ## ["8", "x"].each() do |key| port.update(key) end
+    ## port.value()   # => "8"
+    ## port.error()   # => "digits only"
+    ## ```
+    def validate(callable, refuse: Bool = false)
+      @validator = callable
+      @refuse = refuse
+      @error = @validator.call(self.value())
+      self
+    end
+
+    ## The validator's message for the text, or nil.
+    def error() -> String | Nil = @error
+
+    ## The text's cursor, to set its mode, speed and style and to give it the time.
+    def caret() -> TerminalWidgets::Cursor = @cursor
+
+    ## The time, for a blinking cursor (see `TerminalWidgets::Cursor#at`).
+    def at(seconds)
+      @cursor.at(seconds)
+      self
+    end
+
     def update(key: String) -> Bool
       return false unless @focused
-      if TerminalWidgets.printable?(key)
-        return false if @limit > 0 && @chars.length() >= @limit
-        @chars.insert(@position, key)
-        @position += 1
+      before = @chars.dup()
+      position = @position
+      used = self.edit(key)
+      return false unless used
+      if @chars != before
+        @suggestion_index = 0
+        if @validator != nil
+          @error = @validator.call(self.value())
+          if @error != nil && @refuse
+            @chars = before
+            @position = position
+          end
+        end
+      end
+      @cursor.reset()
+      true
+    end
+
+    # Applies one key; false for a key it doesn't use.
+    def edit(key: String) -> Bool
+      text = TerminalWidgets.pasted(key)
+      text = key if text == nil && TerminalWidgets.printable?(key)
+      if text != nil
+        text.gsub("\r\n", " ").gsub("\n", " ").gsub("\t", " ").chars().each() do |char|
+          break if @limit > 0 && @chars.length() >= @limit
+          next if char.getbyte(0) < 32
+          @chars.insert(@position, char)
+          @position += 1
+        end
         return true
       end
+      suggestion = self.current_suggestion()
       case key
+      when "tab"
+        return false if suggestion == nil
+        self.set_value(suggestion)
+      when "ctrl-n", "down"
+        return false if suggestion == nil
+        @suggestion_index += 1
+      when "ctrl-p", "up"
+        return false if suggestion == nil
+        @suggestion_index -= 1
       when "left", "ctrl-b" then self.set_position(@position - 1)
-      when "right", "ctrl-f" then self.set_position(@position + 1)
+      when "right", "ctrl-f"
+        if suggestion != nil && @position == @chars.length()
+          self.set_value(suggestion)
+        else
+          self.set_position(@position + 1)
+        end
       when "home", "ctrl-a" then self.set_position(0)
       when "end", "ctrl-e" then self.set_position(@chars.length())
+      when "alt-b", "ctrl-left" then @position = TerminalWidgets.word_start(@chars, @position)
+      when "alt-f", "ctrl-right" then @position = TerminalWidgets.word_end(@chars, @position)
       when "backspace"
         return true if @position == 0
         @chars.delete_at(@position - 1)
@@ -123,12 +243,13 @@ module TerminalWidgets
       when "ctrl-u"
         @chars = @chars.drop(@position)
         @position = 0
-      when "ctrl-w"
-        start = @position
-        start -= 1 while start > 0 && @chars[start - 1] == " "
-        start -= 1 while start > 0 && @chars[start - 1] != " "
+      when "ctrl-w", "alt-backspace"
+        start = TerminalWidgets.word_start(@chars, @position)
         @chars = @chars.take(start) + @chars.drop(@position)
         @position = start
+      when "alt-d"
+        stop = TerminalWidgets.word_end(@chars, @position)
+        @chars = @chars.take(@position) + @chars.drop(stop)
       else
         return false
       end
@@ -170,7 +291,7 @@ module TerminalWidgets
         return prompt + @placeholder_style.render(@placeholder) unless @focused
         first = @placeholder.slice(0, 1)
         rest = @placeholder.slice(1, @placeholder.length() - 1)
-        return prompt + @cursor_style.render(first) + @placeholder_style.render(rest)
+        return prompt + @cursor.view(first) + @placeholder_style.render(rest)
       end
       shown = self.shown()
       self.scroll(shown)
@@ -182,11 +303,21 @@ module TerminalWidgets
         cells = shown[index].display_width()
         break if @width > 0 && used + cells > @width
         piece = shown[index]
-        out.append(@focused && index == cursor ? @cursor_style.render(piece) : @text_style.render(piece))
+        out.append(@focused && index == cursor ? @cursor.view(piece) : @text_style.render(piece))
         used += cells
         index += 1
       end
-      out.append(@cursor_style.render(" ")) if @focused && cursor >= index && (@width == 0 || used < @width)
+      if @focused && cursor >= index && (@width == 0 || used < @width)
+        # Past the end: the rest of a suggestion, the cursor on its first letter.
+        rest = []
+        suggestion = @echo == :normal ? self.current_suggestion() : nil
+        rest = suggestion.chars().drop(@chars.length()) if suggestion != nil
+        out.append(@cursor.view(rest.empty?() ? " " : rest[0]))
+        used += 1
+        tail = rest.drop(1).join("")
+        tail = TerminalPaint.truncate(tail, @width - used) if @width > 0
+        out.append(@suggestion_style.render(tail)) if tail != ""
+      end
       prompt + out.to_s()
     end
   end

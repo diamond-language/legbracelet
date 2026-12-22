@@ -168,6 +168,7 @@ module TerminalWidgets
   end
 end
 
+require "./terminal_widgets/cursor"
 require "./terminal_widgets/spinner"
 require "./terminal_widgets/progress"
 require "./terminal_widgets/paginator"

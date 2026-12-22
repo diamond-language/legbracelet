@@ -19,6 +19,12 @@ module TerminalWidgets
       @gradient = [TerminalPaint::Color.parse("#5a56e0"), TerminalPaint::Color.parse("#ee6ff8")]
       @full_color = nil
       @empty_color = TerminalPaint::Color.parse("#606060")
+      @target = 0.0
+      @shown = 0.0
+      @velocity = 0.0
+      @frequency = 18.0
+      @damping = 1.0
+      @clock = nil
     end
 
     def width(n: Int)
@@ -61,8 +67,74 @@ module TerminalWidgets
       TerminalPaint::Color.new(nil, mixed)
     end
 
-    ## The bar at `percent`, from 0.0 to 1.0 (clamped).
-    def view(percent) -> String
+    ## Where the bar should go, from 0.0 to 1.0. The bar moves there over the next moments
+    ## as `at` gives it the time, eased by a spring, and `view()` with no percent draws it
+    ## on its way.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## bar = TerminalWidgets::Progress.new(10, false).at(0.0).set_percent(1.0)
+    ## bar.at(0.05).percent() < 1.0   # => true
+    ## bar.at(2.0).view()             # => "██████████"
+    ## bar.animating?()               # => false
+    ## ```
+    def set_percent(percent)
+      @target = [[percent.to_f(), 0.0].max(), 1.0].min()
+      self
+    end
+
+    ## Adds `amount` (which may be negative) to where the bar should go.
+    def increment(amount) = self.set_percent(@target + amount.to_f())
+
+    ## Where the bar should go.
+    def target() -> Float = @target
+
+    ## Where the bar is now on its way.
+    def percent() -> Float = @shown
+
+    ## How the bar moves: `frequency` is how fast the spring pulls (18 by default), and
+    ## `damping` how much it resists overshooting (1.0, the least that doesn't overshoot).
+    def spring(frequency, damping)
+      @frequency = frequency.to_f()
+      @damping = damping.to_f()
+      self
+    end
+
+    ## The time now, in seconds on any clock that only goes forward. Moves the bar toward its
+    ## target by the time passed since the last call.
+    def at(seconds)
+      now = seconds.to_f()
+      if @clock != nil && now > @clock
+        self.advance(now - @clock)
+      end
+      @clock = now
+      self
+    end
+
+    ## Whether the bar is still on its way to its target.
+    def animating?() -> Bool = (@shown - @target).abs() > 0.001 || @velocity.abs() > 0.001
+
+    # Steps the spring `seconds` forward, in small steps so it stays stable.
+    def advance(seconds: Float)
+      left = [seconds, 1.0].min()
+      while left > 0.0
+        step = [left, 1.0 / 240.0].min()
+        pull = -@frequency * @frequency * (@shown - @target) - 2.0 * @damping * @frequency * @velocity
+        @velocity += pull * step
+        @shown += @velocity * step
+        left -= step
+      end
+      unless self.animating?()
+        @shown = @target
+        @velocity = 0.0
+      end
+    end
+
+    ## The bar at `percent`, from 0.0 to 1.0 (clamped), or where its animation has got to
+    ## when no percent is given.
+    def view(percent = nil) -> String
+      percent = @shown if percent == nil
       percent = [[percent.to_f(), 0.0].max(), 1.0].min()
       label = ""
       if @show_percentage

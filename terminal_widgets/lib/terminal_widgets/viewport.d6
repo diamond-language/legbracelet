@@ -2,7 +2,8 @@ module TerminalWidgets
   ## A window onto text taller than the screen: a log, a pager, a help page. It shows
   ## `height` lines, each cut and padded to `width`, and scrolls with up and down (or `k`,
   ## `j`), page-up and page-down (also `b`, `f` and space), `u` and `d` (or `ctrl-u`,
-  ## `ctrl-d`) for half pages, and home and end.
+  ## `ctrl-d`) for half pages, and home and end. Left and right (or `h`, `l`) scroll lines
+  ## wider than the view sideways, as does the wheel with shift held.
   ##
   ## ```ruby
   ## require_cut "terminal_widgets"
@@ -19,8 +20,15 @@ module TerminalWidgets
       @height = height
       @lines = []
       @offset = 0
+      @x_offset = 0
+      @step = 6
+      @soft_wrap = false
+      @gutter = nil
+      @highlights = []
       @up = TerminalWidgets::Binding.new(["up", "k"], "↑/k", "up")
       @down = TerminalWidgets::Binding.new(["down", "j"], "↓/j", "down")
+      @left = TerminalWidgets::Binding.new(["left", "h"], "←/h", "left")
+      @right = TerminalWidgets::Binding.new(["right", "l"], "→/l", "right")
       @page_up = TerminalWidgets::Binding.new(["page-up", "b"], "b/pgup", "page up")
       @page_down = TerminalWidgets::Binding.new(["page-down", "f", " "], "f/pgdn", "page down")
       @half_up = TerminalWidgets::Binding.new(["u", "ctrl-u"], "u", "½ page up")
@@ -29,7 +37,7 @@ module TerminalWidgets
       @bottom = TerminalWidgets::Binding.new(["end"], "end", "bottom")
     end
 
-    def keys() -> Array = [@up, @down, @page_up, @page_down, @half_up, @half_down, @top, @bottom]
+    def keys() -> Array = [@up, @down, @left, @right, @page_up, @page_down, @half_up, @half_down, @top, @bottom]
 
     ## Replaces the text. The view stays where it was, or moves up if the text got shorter.
     def content(text: String)
@@ -46,9 +54,61 @@ module TerminalWidgets
       self
     end
 
+    ## The columns left and right move sideways (6 by default); 0 turns sideways scrolling
+    ## off.
+    def horizontal_step(n: Int)
+      @step = [n, 0].max()
+      @x_offset = 0 if @step == 0
+      self
+    end
+
+    ## Wraps long lines onto the lines below instead of cutting them. Sideways scrolling has
+    ## nothing to do then.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## TerminalWidgets::Viewport.new(5, 3).soft_wrap().content("one two three").view()   # => "one  \ntwo  \nthree"
+    ## ```
+    def soft_wrap(on: Bool = true)
+      @soft_wrap = on
+      @x_offset = 0
+      @offset = [@offset, self.max_offset()].min()
+      self
+    end
+
+    ## Draws a gutter left of each line with `callable`, which takes the line's index (from
+    ## 0), the number of lines, and whether this is a wrapped continuation, and returns the
+    ## gutter. Every gutter must be the same width.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## def numbers(index: Int, total: Int, soft: Bool) -> String = soft ? "   " : "%2d " % [index + 1]
+    ## TerminalWidgets::Viewport.new(6, 2).gutter(numbers).content("a\nb").view()   # => " 1 a  \n 2 b  "
+    ## ```
+    def gutter(callable)
+      @gutter = callable
+      self
+    end
+
+    ## Draws lines `first` to `last` (from 0, inclusive) of the text in `style`, as for a
+    ## search match or the line a debugger stopped on. Ranges add up; `clear_highlights`
+    ## removes them.
+    def highlight_lines(first: Int, last: Int, style: TerminalPaint::Style)
+      @highlights.push([first, last, style])
+      self
+    end
+
+    def clear_highlights()
+      @highlights = []
+      self
+    end
+
     def offset() -> Int = @offset
+    def x_offset() -> Int = @x_offset
     def line_count() -> Int = @lines.length()
-    def max_offset() -> Int = [@lines.length() - @height, 0].max()
+    def max_offset() -> Int = [self.rows().length() - @height, 0].max()
     def at_top?() -> Bool = @offset == 0
     def at_bottom?() -> Bool = @offset >= self.max_offset()
 
@@ -69,13 +129,29 @@ module TerminalWidgets
     def go_top() = self.go(0)
     def go_bottom() = self.go(self.max_offset())
 
+    ## Scrolls sideways to column `n`, kept in range.
+    def go_column(n: Int)
+      widest = 0
+      @lines.each() do |line| widest = [widest, TerminalPaint.width(line)].max() end
+      @x_offset = [[n, 0].max(), [widest - self.text_width(), 0].max()].min()
+      self
+    end
+
+    def scroll_left(n = nil) = self.go_column(@x_offset - (n == nil ? @step : n))
+    def scroll_right(n = nil) = self.go_column(@x_offset + (n == nil ? @step : n))
+
     def update(key: String) -> Bool
-      before = @offset
+      before = [@offset, @x_offset]
       half = [@height / 2, 1].max()
+      sideways = @step > 0 && !@soft_wrap
       if @up.match?(key)
         self.scroll_up()
       elsif @down.match?(key)
         self.scroll_down()
+      elsif sideways && @left.match?(key)
+        self.scroll_left()
+      elsif sideways && @right.match?(key)
+        self.scroll_right()
       elsif @page_up.match?(key)
         self.scroll_up(@height)
       elsif @page_down.match?(key)
@@ -88,17 +164,98 @@ module TerminalWidgets
         self.go_top()
       elsif @bottom.match?(key)
         self.go_bottom()
-      elsif TerminalWidgets.wheel(key) != 0
-        self.scroll_down(3 * TerminalWidgets.wheel(key))
+      elsif key.start_with?("mouse:")
+        across = TerminalWidgets::Viewport.sideways(key)
+        if across != 0
+          return false unless sideways
+          self.scroll_right(across * @step)
+        elsif TerminalWidgets.wheel(key) != 0
+          self.scroll_down(3 * TerminalWidgets.wheel(key))
+        else
+          return false
+        end
       else
         return false
       end
-      @offset != before
+      [@offset, @x_offset] != before
+    end
+
+    # -1 or 1 for a wheel turned sideways (or turned with shift held), 0 otherwise.
+    def self.sideways(key: String) -> Int
+      button = key.split(":")[1]
+      return -1 if button.end_with?("wheel-left") || (button.include?("shift+") && button.end_with?("wheel-up"))
+      return 1 if button.end_with?("wheel-right") || (button.include?("shift+") && button.end_with?("wheel-down"))
+      0
+    end
+
+    ## The index of the text line at row `y` of the view (from 0), or nil past the end. For
+    ## clicks: `TerminalWidgets.click(key)` gives the row.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## pager = TerminalWidgets::Viewport.new(4, 2).content("one\ntwo\nthree")
+    ## pager.update("down")
+    ## pager.click(1)   # => 2
+    ## ```
+    def click(y: Int) -> Int | Nil
+      rows = self.rows()
+      index = @offset + y
+      return nil if y < 0 || y >= @height || index >= rows.length()
+      rows[index][0]
+    end
+
+    # Columns left for text after the gutter.
+    def text_width() -> Int
+      return @width if @gutter == nil
+      [@width - TerminalPaint.width(@gutter.call(0, @lines.length(), false)), 1].max()
+    end
+
+    # The screen lines as [line index, text, continuation?]: one per line, or several for a
+    # wrapped one.
+    def rows() -> Array
+      out = []
+      @lines.each_with_index() do |line, index|
+        if @soft_wrap
+          pieces = TerminalPaint.wrap(line, self.text_width())
+          pieces = [""] if pieces.empty?()
+          pieces.each_with_index() do |piece, part| out.push([index, piece, part > 0]) end
+        else
+          out.push([index, line, false])
+        end
+      end
+      out
+    end
+
+    # `line` from column `@x_offset` on.
+    def shift(line: String) -> String
+      return line if @x_offset == 0
+      out = StringBuilder.new()
+      skipped = 0
+      TerminalPaint.tokens(line).each() do |token|
+        piece, escape = token
+        if escape || skipped >= @x_offset
+          out.append(piece)
+          next
+        end
+        skipped += piece.display_width()
+        # A wide character cut in half leaves a space.
+        out.append(" ") if skipped > @x_offset
+      end
+      out.to_s()
     end
 
     def view() -> String
-      shown = @lines.slice(@offset, @height) || []
-      lines = shown.map() do |line| TerminalWidgets.fit(line, @width) end
+      width = self.text_width()
+      shown = self.rows().slice(@offset, @height) || []
+      lines = shown.map() do |entry|
+        index, text, soft = entry
+        line = TerminalWidgets.fit(self.shift(text), width)
+        style = nil
+        @highlights.each() do |range| style = range[2] if style == nil && index >= range[0] && index <= range[1] end
+        line = style.render(line) if style != nil
+        @gutter == nil ? line : @gutter.call(index, @lines.length(), soft) + line
+      end
       lines.push(" " * @width) while lines.length() < @height
       lines.join("\n")
     end
