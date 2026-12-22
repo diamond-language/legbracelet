@@ -1,0 +1,246 @@
+module TerminalPaint
+  ## A block of text placed on a `TerminalPaint::Canvas`: its position in columns (`x`) and
+  ## lines (`y`) from the top left, its depth (`z`; higher is drawn on top), and an `id` to
+  ## find it by. Setters change the layer and return it. Layers added to a layer with
+  ## `add_layers` move with it: their positions count from its corner, and their depth from
+  ## its depth.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_paint"
+  ##
+  ## dialog = TerminalPaint::Layer.new("+--+\n|ok|\n+--+").x(2).y(1).z(1).id("dialog")
+  ## dialog.get_width()   # => 4
+  ## ```
+  class Layer
+    def initialize(content: String)
+      @content = content
+      @x = 0
+      @y = 0
+      @z = 0
+      @id = nil
+      @layers = []
+    end
+
+    def x(n: Int)
+      @x = n
+      self
+    end
+
+    def y(n: Int)
+      @y = n
+      self
+    end
+
+    def z(n: Int)
+      @z = n
+      self
+    end
+
+    def id(name)
+      @id = name
+      self
+    end
+
+    ## Places `layers` on this one, counting their positions from its corner.
+    def add_layers(*layers)
+      @layers = @layers + layers
+      self
+    end
+
+    def get_x() -> Int = @x
+    def get_y() -> Int = @y
+    def get_z() -> Int = @z
+    def get_id() = @id
+    def get_content() -> String = @content
+    def get_layers() -> Array = @layers
+    def get_width() -> Int = TerminalPaint.width(@content)
+    def get_height() -> Int = TerminalPaint.height(@content)
+  end
+
+  ## Layers drawn over each other: each covers the cells under its whole rectangle, in
+  ## order of depth (later layers first among equal depths), and the cells it doesn't cover
+  ## keep their characters and styles. For popups, dialogs and overlays. The canvas starts
+  ## at column 0, line 0; anything placed left of or above that is cut off.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_paint"
+  ##
+  ## back = TerminalPaint::Layer.new("......\n......\n......")
+  ## popup = TerminalPaint::Layer.new("[hi]").x(1).y(1).z(1)
+  ## TerminalPaint::Canvas.new(back, popup).render()   # => "......\n.[hi].\n......"
+  ## ```
+  class Canvas
+    def initialize(*layers)
+      @layers = layers
+    end
+
+    ## Adds layers.
+    def add_layers(*layers)
+      @layers = @layers + layers
+      self
+    end
+
+    def layers() -> Array = @layers
+
+    ## Every layer, nested ones too, as [layer, x, y, z] on the canvas, in drawing order:
+    ## by depth, and in the order they were added among equal depths.
+    def placed() -> Array
+      out = []
+      @layers.each() do |layer| self.place(layer, 0, 0, 0, out) end
+      order = out.map_with_index() do |entry, number| [entry[3], number, entry] end
+      order.sort().map() do |entry| entry[2] end
+    end
+
+    def place(layer: TerminalPaint::Layer, x: Int, y: Int, z: Int, out: Array)
+      left = x + layer.get_x()
+      top = y + layer.get_y()
+      depth = z + layer.get_z()
+      out.push([layer, left, top, depth])
+      layer.get_layers().each() do |child| self.place(child, left, top, depth, out) end
+    end
+
+    ## `[x, y, width, height]` of the rectangle around every layer.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint::Canvas.new(TerminalPaint::Layer.new("ab").x(3), TerminalPaint::Layer.new("c\nd").y(1)).bounds()   # => [0, 0, 5, 3]
+    ## ```
+    def bounds() -> Array[Int]
+      entries = self.placed()
+      return [0, 0, 0, 0] if entries.empty?()
+      left = nil
+      top = nil
+      right = nil
+      bottom = nil
+      entries.each() do |entry|
+        layer = entry[0]
+        left = entry[1] if left == nil || entry[1] < left
+        top = entry[2] if top == nil || entry[2] < top
+        far = entry[1] + layer.get_width()
+        low = entry[2] + layer.get_height()
+        right = far if right == nil || far > right
+        bottom = low if bottom == nil || low > bottom
+      end
+      [left, top, right - left, bottom - top]
+    end
+
+    ## The layer with this id, nested ones included; nil when there is none.
+    def get(id) -> TerminalPaint::Layer | Nil
+      found = self.placed().find() do |entry| entry[0].get_id() == id end
+      found == nil ? nil : found[0]
+    end
+
+    ## The top layer covering column `x`, line `y`, or nil. For working out what a mouse
+    ## click landed on.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## canvas = TerminalPaint::Canvas.new(TerminalPaint::Layer.new("....").id("back"), TerminalPaint::Layer.new("ok").x(1).z(1).id("button"))
+    ## canvas.hit(2, 0).get_id()   # => "button"
+    ## canvas.hit(0, 0).get_id()   # => "back"
+    ## ```
+    def hit(x: Int, y: Int) -> TerminalPaint::Layer | Nil
+      found = nil
+      self.placed().each() do |entry|
+        layer = entry[0]
+        inside = x >= entry[1] && x < entry[1] + layer.get_width() && y >= entry[2] && y < entry[2] + layer.get_height()
+        found = layer if inside
+      end
+      found
+    end
+
+    ## The layers drawn into one String.
+    def render() -> String
+      entries = self.placed()
+      return "" if entries.empty?()
+      width = 0
+      height = 0
+      entries.each() do |entry|
+        width = [width, entry[1] + entry[0].get_width()].max()
+        height = [height, entry[2] + entry[0].get_height()].max()
+      end
+      return "" if width <= 0 || height <= 0
+
+      # Each cell is [text, style, link]; "" text marks the right half of a wide character.
+      grid = (0...height).map() do |row| (0...width).map() do |column| [" ", "", ""] end end
+      entries.each() do |entry| TerminalPaint::Canvas.draw(grid, entry[0], entry[1], entry[2], width, height) end
+      grid.map() do |row| TerminalPaint::Canvas.emit(row) end.join("\n")
+    end
+
+    def to_s() -> String = self.render()
+
+    # Draws one layer's rectangle into the grid, cut to the canvas.
+    def self.draw(grid: Array, layer: TerminalPaint::Layer, left: Int, top: Int, width: Int, height: Int)
+      layer_width = layer.get_width()
+      lines = TerminalPaint.carry_styles(TerminalPaint.lines(layer.get_content()))
+      lines.each_with_index() do |line, offset|
+        row = top + offset
+        next if row < 0 || row >= height
+        style = ""
+        link = ""
+        column = left
+        TerminalPaint.tokens(line).each() do |token|
+          piece, escape = token
+          if escape
+            link = TerminalPaint.link_state(link, piece)
+            if piece.start_with?("\e[") && piece.end_with?("m")
+              style = piece == RESET || piece == "\e[m" ? "" : style + piece
+            end
+            next
+          end
+          cells = piece.display_width()
+          next if cells == 0
+          TerminalPaint::Canvas.put(grid[row], column, [piece, style, link], width)
+          TerminalPaint::Canvas.put(grid[row], column + 1, ["", style, link], width) if cells == 2
+          column += cells
+        end
+        while column < left + layer_width
+          TerminalPaint::Canvas.put(grid[row], column, [" ", "", ""], width)
+          column += 1
+        end
+      end
+    end
+
+    # Sets one cell, turning a wide character that loses half of itself into a space.
+    def self.put(row: Array, column: Int, cell: Array, width: Int)
+      return if column < 0 || column >= width
+      old = row[column]
+      if old[0] == "" && column > 0 && cell[0] != ""
+        left = row[column - 1]
+        row[column - 1] = [" ", left[1], left[2]]
+      end
+      if old[0] != "" && old[0].display_width() == 2 && column + 1 < width && row[column + 1][0] == ""
+        right = row[column + 1]
+        row[column + 1] = [" ", right[1], right[2]]
+      end
+      row[column] = cell
+    end
+
+    # One row of cells as text, with escapes only where the style or link changes.
+    def self.emit(row: Array) -> String
+      out = StringBuilder.new()
+      style = ""
+      link = ""
+      row.each() do |cell|
+        text, cell_style, cell_link = cell
+        next if text == ""
+        if cell_link != link
+          out.append(LINK_END) if link != ""
+          out.append(cell_link) if cell_link != ""
+          link = cell_link
+        end
+        if cell_style != style
+          out.append(RESET) if style != ""
+          out.append(cell_style)
+          style = cell_style
+        end
+        out.append(text)
+      end
+      out.append(RESET) if style != ""
+      out.append(LINK_END) if link != ""
+      out.to_s()
+    end
+  end
+end

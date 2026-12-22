@@ -1,0 +1,167 @@
+module TerminalPaint
+  ## `text` with the characters in each range drawn in that range's style. Each range is
+  ## `[start, stop, style]`: characters from `start` up to but not including `stop`,
+  ## counting visible characters only (escape sequences don't count). Where ranges overlap,
+  ## the first one wins. Styles already in `text` carry on after each range.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_paint"
+  ##
+  ## TerminalPaint.use_profile(:ansi)
+  ## bold = TerminalPaint::Style.new().bold()
+  ## TerminalPaint.style_ranges("hello world", [[0, 5, bold]])   # => "\x1b[1mhello\x1b[0m world"
+  ## TerminalPaint.use_profile(nil)
+  ## ```
+  def self.style_ranges(text: String, ranges: Array) -> String
+    profile = TerminalPaint.profile()
+    out = StringBuilder.new()
+    open = ""
+    index = 0
+    current = -1
+    segment = StringBuilder.new()
+
+    # Writes the characters gathered for one range (or for none), then starts over.
+    def flush(out: StringBuilder, segment: StringBuilder, range, open: String, profile: Symbol)
+      return if segment.length() == 0
+      if range == nil
+        out.append(segment.to_s())
+        return
+      end
+      start = range[2].text_sequence(profile)
+      out.append(RESET) if open != "" && start != ""
+      out.append(TerminalPaint::Style.paint(segment.to_s(), start))
+      out.append(open) if open != "" && start != ""
+    end
+
+    TerminalPaint.tokens(text).each() do |token|
+      piece, escape = token
+      if escape
+        flush(out, segment, current < 0 ? nil : ranges[current], open, profile)
+        segment = StringBuilder.new()
+        out.append(piece)
+        if piece.start_with?("\e[") && piece.end_with?("m")
+          open = piece == RESET || piece == "\e[m" ? "" : open + piece
+        end
+        next
+      end
+      found = -1
+      ranges.each_with_index() do |candidate, number|
+        if found < 0 && index >= candidate[0] && index < candidate[1]
+          found = number
+        end
+      end
+      unless found == current
+        flush(out, segment, current < 0 ? nil : ranges[current], open, profile)
+        segment = StringBuilder.new()
+        current = found
+      end
+      segment.append(piece)
+      index += 1
+    end
+    flush(out, segment, current < 0 ? nil : ranges[current], open, profile)
+    out.to_s()
+  end
+
+  ## `text` with the characters at `indexes` drawn in `matched` and the rest in `unmatched`,
+  ## as for showing which letters a fuzzy search matched.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_paint"
+  ##
+  ## TerminalPaint.use_profile(:ansi)
+  ## hit = TerminalPaint::Style.new().underline()
+  ## TerminalPaint.style_runes("paint", [0, 1], hit, TerminalPaint::Style.new())   # => "\x1b[4mpa\x1b[0mint"
+  ## TerminalPaint.use_profile(nil)
+  ## ```
+  def self.style_runes(text: String, indexes: Array, matched: TerminalPaint::Style, unmatched: TerminalPaint::Style) -> String
+    out = StringBuilder.new()
+    run = StringBuilder.new()
+    run_matched = nil
+    index = 0
+    text.each_char() do |char|
+      hit = indexes.include?(index)
+      if run_matched != nil && hit != run_matched
+        out.append((run_matched ? matched : unmatched).render(run.to_s()))
+        run = StringBuilder.new()
+      end
+      run_matched = hit
+      run.append(char)
+      index += 1
+    end
+    out.append((run_matched ? matched : unmatched).render(run.to_s())) if run.length() > 0
+    out.to_s()
+  end
+
+  ## `text` with its colors turned into the nearest ones `profile` shows (the detected
+  ## profile by default). Under `:none` its style sequences are taken out altogether.
+  ## For text styled somewhere else, such as true-color output from another program.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_paint"
+  ##
+  ## TerminalPaint.downgrade("\e[1;38;2;255;135;0mhot\e[0m", :ansi256)   # => "\x1b[1;38;5;208mhot\x1b[0m"
+  ## TerminalPaint.downgrade("\e[1mhot\e[0m", :none)                      # => "hot"
+  ## ```
+  def self.downgrade(text: String, profile = nil) -> String
+    profile = TerminalPaint.profile() if profile == nil
+    return text if profile == :true_color
+    out = StringBuilder.new()
+    TerminalPaint.tokens(text).each() do |token|
+      piece, escape = token
+      if escape && piece.start_with?("\e[") && piece.end_with?("m")
+        out.append(TerminalPaint.downgrade_sgr(piece, profile)) unless profile == :none
+      else
+        out.append(piece)
+      end
+    end
+    out.to_s()
+  end
+
+  # One SGR sequence with its colors converted to `profile`.
+  def self.downgrade_sgr(sequence: String, profile: Symbol) -> String
+    params = sequence.slice(2, sequence.length() - 3).split(";")
+    out = []
+    position = 0
+    while position < params.length()
+      param = params[position]
+      lead = ["38", "48", "58"].include?(param)
+      if lead && params[position + 1] == "2" && position + 4 < params.length()
+        rgb = [params[position + 2].to_i(), params[position + 3].to_i(), params[position + 4].to_i()]
+        out.push(TerminalPaint.color_sgr(TerminalPaint::Color.new(nil, rgb), param, profile))
+        position += 5
+        next
+      end
+      if lead && params[position + 1] == "5" && position + 2 < params.length()
+        color = TerminalPaint::Color.new(params[position + 2].to_i(), nil)
+        out.push(TerminalPaint.color_sgr(color, param, profile))
+        position += 3
+        next
+      end
+      out.push(param)
+      position += 1
+    end
+    "\e[#{out.join(";")}m"
+  end
+
+  def self.color_sgr(color: TerminalPaint::Color, lead: String, profile: Symbol) -> String
+    return color.underline_sgr(profile) if lead == "58"
+    color.sgr(profile, lead == "48")
+  end
+
+  ## Writes `parts` to standard output, joined, with colors turned into the nearest the
+  ## terminal shows (see `downgrade`), and none at all into a pipe.
+  def self.print(*parts)
+    STDOUT.write(TerminalPaint.downgrade(parts.map() do |part| part.to_s() end.join("")))
+    nil
+  end
+
+  ## `print` with a newline after.
+  def self.println(*parts)
+    TerminalPaint.print(*parts, "\n")
+  end
+
+  ## `print` of `format % args`.
+  def self.printf(format: String, *args)
+    TerminalPaint.print(format % args)
+  end
+end

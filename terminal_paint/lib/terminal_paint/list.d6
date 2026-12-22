@@ -17,6 +17,9 @@ module TerminalPaint
       @enumerator_style = TerminalPaint::Style.new()
       @item_style = TerminalPaint::Style.new()
       @align = false
+      @indenter = nil
+      @offset = [0, 0]
+      @hidden = false
     end
 
     ## Adds items.
@@ -88,29 +91,78 @@ module TerminalPaint
       end
     end
 
+    ## What goes under a marker on an item's later lines: a callable taking the items and
+    ## the index and returning it. Without one, spaces as wide as the marker.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## bar = TerminalPaint::List.new("a\nb").indenter(TerminalPaint::List.bar_indent)
+    ## bar.render()   # => "• a\n│ b"
+    ## ```
+    def indenter(callable)
+      @indenter = callable
+      self
+    end
+
+    ## An indenter that draws a line down from the marker.
+    def self.bar_indent(items: Array, index: Int) -> String = "│ "
+
+    ## Shows only a window of the items: skips the first `start` and the last `stop`.
+    ## Numbers count from the first item still, so a window of a numbered list keeps its
+    ## numbers.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint::List.new("a", "b", "c", "d").enumerator(:arabic).offset(1, 1).render()   # => "2. b\n3. c"
+    ## ```
+    def offset(start: Int, stop: Int = 0)
+      @offset = [[start, 0].max(), [stop, 0].max()]
+      self
+    end
+
+    ## Hides the list, so it draws nothing; a hidden nested list takes no lines. For
+    ## collapsing.
+    def hide(on: Bool = true)
+      @hidden = on
+      self
+    end
+
+    def hidden?() -> Bool = @hidden
+
     def render() -> String
+      return "" if @hidden
       entries = @items.reject() do |item| item.is_a?(TerminalPaint::List) end
       markers = []
       entries.each_with_index() do |entry, index| markers.push(self.marker(entries, index)) end
+      first = @offset[0]
+      after = entries.length() - @offset[1]
       widest = 0
-      markers.each() do |marker| widest = [widest, TerminalPaint.width(marker)].max() end
+      markers.each_with_index() do |marker, index|
+        widest = [widest, TerminalPaint.width(marker)].max() if index >= first && index < after
+      end
       lines = []
       indent = 0
-      position = 0
+      position = -1
       @items.each() do |item|
+        shown = position < 0 ? first == 0 : position >= first && position < after
         if item.is_a?(TerminalPaint::List)
+          next if !shown || item.hidden?()
           TerminalPaint.lines(item.render()).each() do |line|
             lines.push(line == "" ? "" : " " * indent + line)
           end
           next
         end
-        marker = markers[position]
         position += 1
+        next unless position >= first && position < after
+        marker = markers[position]
         marker = " " * (widest - TerminalPaint.width(marker)) + marker if @align
         prefix = @enumerator_style.render(marker) + " "
         indent = TerminalPaint.width(prefix)
+        under = @indenter == nil ? " " * indent : @enumerator_style.render(@indenter.call(entries, position))
         TerminalPaint.lines(@item_style.render(item.to_s())).each_with_index() do |line, offset|
-          lines.push((offset == 0 ? prefix : " " * indent) + line)
+          lines.push((offset == 0 ? prefix : under) + line)
         end
       end
       lines.join("\n")
@@ -137,6 +189,9 @@ module TerminalPaint
       @enumerator_style = TerminalPaint::Style.new()
       @item_style = TerminalPaint::Style.new()
       @root_style = TerminalPaint::Style.new()
+      @indenter = nil
+      @offset = [0, 0]
+      @hidden = false
     end
 
     def root() = @root
@@ -176,7 +231,40 @@ module TerminalPaint
       self
     end
 
+    ## What goes under a child's branch on its later lines and in front of its own children:
+    ## a callable taking the children and the index and returning it. Without one, the
+    ## indents given to `branches` ("│   " and, under the last child, spaces).
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## dots = TerminalPaint::Tree.new("r").child(TerminalPaint::Tree.new("a").child("b")).indenter(TerminalPaint::Tree.dot_indent)
+    ## dots.render()   # => "r\n└── a\n·   └── b"
+    ## ```
+    def indenter(callable)
+      @indenter = callable
+      self
+    end
+
+    ## An indenter of a dot and spaces.
+    def self.dot_indent(children: Array, index: Int) -> String = "·   "
+
+    ## Shows only a window of the children: skips the first `start` and the last `stop`.
+    def offset(start: Int, stop: Int = 0)
+      @offset = [[start, 0].max(), [stop, 0].max()]
+      self
+    end
+
+    ## Hides the tree, so it draws nothing; a hidden subtree takes no lines. For collapsing.
+    def hide(on: Bool = true)
+      @hidden = on
+      self
+    end
+
+    def hidden?() -> Bool = @hidden
+
     def render() -> String
+      return "" if @hidden
       lines = []
       lines = TerminalPaint.lines(self.root_label()) if @root != nil
       lines = lines + self.child_lines()
@@ -188,20 +276,26 @@ module TerminalPaint
     # The children's lines, with branches. A rootless tree's children hang under the
     # child before it, drawn with that child's indent.
     def child_lines() -> Array
-      shown = @children.reject() do |child| child.is_a?(TerminalPaint::Tree) && child.root() == nil end
+      shown = @children.reject() do |child| TerminalPaint::Tree.rootless?(child) || TerminalPaint::Tree.hidden_child?(child) end
+      first = @offset[0]
+      after = shown.length() - @offset[1]
       lines = []
       position = -1
       @children.each() do |child|
-        if child.is_a?(TerminalPaint::Tree) && child.root() == nil
-          last = position == shown.length() - 1
-          indent = @enumerator_style.render(@indents[last ? 1 : 0])
+        next if TerminalPaint::Tree.hidden_child?(child)
+        visible = position < 0 ? first == 0 : position >= first && position < after
+        if TerminalPaint::Tree.rootless?(child)
+          next unless visible
+          last = position == after - 1
+          indent = self.indent(shown, position, last)
           child.child_lines().each() do |line| lines.push(indent + line) end
           next
         end
         position += 1
-        last = position == shown.length() - 1
+        next unless position >= first && position < after
+        last = position == after - 1
         branch = @enumerator_style.render(@branches[last ? 1 : 0])
-        indent = @enumerator_style.render(@indents[last ? 1 : 0])
+        indent = self.indent(shown, position, last)
         if child.is_a?(TerminalPaint::Tree)
           label = TerminalPaint.lines(child.root_label())
           label.each_with_index() do |line, offset| lines.push((offset == 0 ? branch : indent) + line) end
@@ -214,6 +308,14 @@ module TerminalPaint
       end
       lines
     end
+
+    def indent(shown: Array, position: Int, last: Bool) -> String
+      return @enumerator_style.render(@indenter.call(shown, position)) if @indenter != nil
+      @enumerator_style.render(@indents[last ? 1 : 0])
+    end
+
+    def self.rootless?(child) -> Bool = child.is_a?(TerminalPaint::Tree) && child.root() == nil
+    def self.hidden_child?(child) -> Bool = child.is_a?(TerminalPaint::Tree) && child.hidden?()
 
     def root_label() -> String = @root_style.render(@root.to_s())
   end

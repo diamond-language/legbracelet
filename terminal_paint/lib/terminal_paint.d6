@@ -21,6 +21,9 @@
 module TerminalPaint
   RESET = "\e[0m"
 
+  # Ends a hyperlink (OSC 8 with no URL).
+  LINK_END = "\e]8;;\e\\"
+
   # A CSI sequence (ESC [ ... final), an OSC sequence (ESC ] ... BEL or ESC \), or a
   # two-byte escape. Nothing here prints, so it takes no columns.
   ESCAPE = Regexp.new("\e\\[[0-?]*[ -/]*[@-~]|\e\\][^\a\e]*(\a|\e\\\\)|\e[@-Z\\\\-_]")
@@ -105,11 +108,13 @@ module TerminalPaint
     out = StringBuilder.new()
     used = 0
     styled = false
+    link = ""
     TerminalPaint.tokens(text).each() do |token|
       piece, escape = token
       if escape
         out.append(piece)
-        styled = true
+        link = TerminalPaint.link_state(link, piece)
+        styled = true unless piece.start_with?("\e]8;")
         next
       end
       cells = piece.display_width()
@@ -118,7 +123,18 @@ module TerminalPaint
       used += cells
     end
     out.append(RESET) if styled
+    out.append(LINK_END) if link != ""
     out.to_s()
+  end
+
+  # The hyperlink open after `piece`, given the one open before it: `piece` itself when it
+  # starts a link (OSC 8 with a URL), "" when it ends one, `link` otherwise.
+  def self.link_state(link: String, piece: String) -> String
+    return link unless piece.start_with?("\e]8;")
+    body = piece.slice(4, piece.length() - 4)
+    url = body.include?(";") ? body.split(";", 2)[1] : ""
+    url = url.sub(Regexp.new("(\a|\e\\\\)$"), "")
+    url == "" ? "" : piece
   end
 
   ## `text` broken into lines at most `width` columns wide: at spaces where it can, inside a
@@ -171,9 +187,9 @@ module TerminalPaint
     TerminalPaint.carry_styles(lines)
   end
 
-  ## `lines` made to stand alone: a style still open at the end of a line is reset there
-  ## and started again at the beginning of the next, so each line can be indented, framed
-  ## or drawn on its own. `wrap` does this to the lines it returns.
+  ## `lines` made to stand alone: a style or hyperlink still open at the end of a line is
+  ## closed there and opened again at the beginning of the next, so each line can be
+  ## indented, framed or drawn on its own. `wrap` does this to the lines it returns.
   ##
   ## ```ruby
   ## require_cut "terminal_paint"
@@ -182,18 +198,23 @@ module TerminalPaint
   ## ```
   def self.carry_styles(lines: Array) -> Array[String]
     open = ""
+    link = ""
     lines.map() do |line|
-      out = open + line
+      out = link + open + line
       TerminalPaint.tokens(line).each() do |token|
         piece, escape = token
-        next unless escape && piece.start_with?("\e[") && piece.end_with?("m")
+        next unless escape
+        link = TerminalPaint.link_state(link, piece)
+        next unless piece.start_with?("\e[") && piece.end_with?("m")
         if piece == RESET || piece == "\e[m"
           open = ""
         else
           open = open + piece
         end
       end
-      open == "" || out.end_with?(RESET) ? out : out + RESET
+      out = out + RESET unless open == "" || out.end_with?(RESET)
+      out = out + LINK_END unless link == "" || out.end_with?(LINK_END)
+      out
     end
   end
 
@@ -260,6 +281,70 @@ module TerminalPaint
   ## Says whether the background is dark, instead of reading `COLORFGBG`.
   def self.use_dark_background(dark) = @@dark = dark
 
+  ## The terminal's background color, asked of the terminal itself (an OSC 11 query), or
+  ## nil when standard input and output aren't both a terminal or no answer comes within
+  ## `wait` milliseconds. Ask before a program takes over the screen: the answer arrives on
+  ## standard input, and anything typed while waiting is lost.
+  def self.background_color(wait: Int = 100) -> TerminalPaint::Color | Nil
+    return nil unless IO.tty?(:stdin) && IO.tty?(:stdout)
+    reply = ""
+    STDIN.raw() do
+      STDOUT.write("\e]11;?\a")
+      STDOUT.flush()
+      deadline = Time.monotonic() + wait / 1000.0
+      while !reply.include?("\a") && !reply.include?("\e\\")
+        left = ((deadline - Time.monotonic()) * 1000.0).round()
+        break if left <= 0 || !IO.poll([STDIN], [], left)["readable"][0]
+        bytes = STDIN.readpartial(64)
+        break if bytes == nil
+        reply = reply + bytes
+      end
+    end
+    TerminalPaint.parse_background_reply(reply)
+  end
+
+  ## The color in a terminal's answer to an OSC 11 query, such as
+  ## `"\e]11;rgb:1e1e/1e1e/2e2e\a"`; nil when it has none. Each channel has one to four
+  ## hex digits.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_paint"
+  ##
+  ## TerminalPaint.parse_background_reply("\e]11;rgb:ffff/8080/0000\e\\").hex()   # => "#ff8000"
+  ## ```
+  def self.parse_background_reply(reply: String) -> TerminalPaint::Color | Nil
+    found = Regexp.new("rgba?:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})").match_data(reply, 0)
+    return nil if found == nil
+    channels = [found[1], found[2], found[3]].map() do |digits|
+      top = pow(16, digits.length()) - 1
+      digits.to_i(16) * 255.0 / top
+    end
+    TerminalPaint::Color.from_rgb(channels)
+  end
+
+  ## Whether the background is dark: asked of the terminal (see `background_color`), and
+  ## when it doesn't answer, guessed as `dark_background?` does. The answer is remembered
+  ## for `dark_background?` and `adaptive`.
+  def self.has_dark_background?(wait: Int = 100) -> Bool
+    color = TerminalPaint.background_color(wait)
+    return TerminalPaint.dark_background?() if color == nil
+    dark = TerminalPaint.dark?(color)
+    @@dark = dark
+    dark
+  end
+
+  ## Whether `color` reads as dark: its lightness (CIE L*) is under half.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_paint"
+  ##
+  ## TerminalPaint.dark?("#1e1e2e")   # => true
+  ## TerminalPaint.dark?("#eff1f5")   # => false
+  ## ```
+  def self.dark?(color) -> Bool
+    TerminalPaint::Color.to_lab(TerminalPaint::Color.parse(color).rgb_value())[0] < 50.0
+  end
+
   ## A color for `Style#foreground` and the like: one color on a light background and
   ## another on a dark one (see `dark_background?`). Each may be anything `TerminalPaint::Color.parse`
   ## takes.
@@ -284,13 +369,189 @@ module TerminalPaint
              [0, 128, 128], [192, 192, 192], [128, 128, 128], [255, 0, 0], [0, 255, 0],
              [255, 255, 0], [0, 0, 255], [255, 0, 255], [0, 255, 255], [255, 255, 255]]
 
-    def initialize(index, rgb)
+    def initialize(index, rgb, choices = nil)
       @index = index
       @rgb = rgb
+      @choices = choices
     end
 
     def index() = @index
     def rgb() = @rgb
+
+    ## A color that says exactly what to use under each profile, instead of letting the
+    ## nearest be worked out: `true_color` (`"#rrggbb"`), `ansi256` and `ansi` (each anything
+    ## `parse` takes). Lip Gloss calls it a complete color.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## accent = TerminalPaint::Color.complete("#ff5f87", 204, 13)
+    ## accent.sgr(:ansi256, false)   # => "38;5;204"
+    ## accent.sgr(:ansi, false)      # => "95"
+    ## ```
+    def self.complete(true_color, ansi256, ansi) -> TerminalPaint::Color
+      choices = {"true_color": TerminalPaint::Color.parse(true_color),
+                 "ansi256": TerminalPaint::Color.parse(ansi256), "ansi": TerminalPaint::Color.parse(ansi)}
+      truecolor = choices["true_color"]
+      TerminalPaint::Color.new(truecolor.index(), truecolor.rgb(), choices)
+    end
+
+    ## The color's RGB value, from the palette for a numbered color.
+    def rgb_value() -> Array[Int] = @rgb != nil ? @rgb : TerminalPaint::Color.palette(@index)
+
+    ## The color as `"#rrggbb"`.
+    def hex() -> String
+      value = self.rgb_value()
+      "#%02x%02x%02x" % [value[0], value[1], value[2]]
+    end
+
+    ## The color made darker by `amount`, from 0.0 (no change) to 1.0 (black).
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint::Color.parse("#ff8800").darken(0.5).hex()   # => "#804400"
+    ## ```
+    def darken(amount) -> TerminalPaint::Color
+      keep = 1.0 - TerminalPaint::Color.fraction(amount)
+      TerminalPaint::Color.from_rgb(self.rgb_value().map() do |value| value * keep end)
+    end
+
+    ## The color made lighter by `amount`, from 0.0 (no change) to 1.0 (white).
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint::Color.parse("#004080").lighten(0.5).hex()   # => "#80a0c0"
+    ## ```
+    def lighten(amount) -> TerminalPaint::Color
+      part = TerminalPaint::Color.fraction(amount)
+      TerminalPaint::Color.from_rgb(self.rgb_value().map() do |value| value + (255 - value) * part end)
+    end
+
+    ## The color across the color wheel: its hue turned half way round, saturation and
+    ## lightness kept.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint::Color.parse("#ff0000").complementary().hex()   # => "#00ffff"
+    ## ```
+    def complementary() -> TerminalPaint::Color
+      red, green, blue = self.rgb_value().map() do |value| value / 255.0 end
+      high = [red, green, blue].max()
+      low = [red, green, blue].min()
+      lightness = (high + low) / 2.0
+      return TerminalPaint::Color.from_rgb(self.rgb_value()) if high == low
+      chroma = high - low
+      saturation = lightness > 0.5 ? chroma / (2.0 - high - low) : chroma / (high + low)
+      hue = if high == red
+              (green - blue) / chroma + (green < blue ? 6.0 : 0.0)
+            elsif high == green
+              (blue - red) / chroma + 2.0
+            else
+              (red - green) / chroma + 4.0
+            end
+      hue = (hue / 6.0 + 0.5) % 1.0
+      TerminalPaint::Color.from_hsl(hue, saturation, lightness)
+    end
+
+    ## The color drawn at `opacity` (0.0 to 1.0) over `under`, as one opaque color; terminals
+    ## have no transparency. `under` defaults to black on a dark background and white on a
+    ## light one (see `TerminalPaint.dark_background?`).
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint::Color.parse("#ffffff").alpha(0.5, "#000000").hex()   # => "#808080"
+    ## ```
+    def alpha(opacity, under = nil) -> TerminalPaint::Color
+      under = TerminalPaint.dark_background?() ? "#000000" : "#ffffff" if under == nil
+      part = TerminalPaint::Color.fraction(opacity)
+      below = TerminalPaint::Color.parse(under).rgb_value()
+      top = self.rgb_value()
+      TerminalPaint::Color.from_rgb([0, 1, 2].map() do |channel| top[channel] * part + below[channel] * (1.0 - part) end)
+    end
+
+    # `amount` held between 0.0 and 1.0.
+    def self.fraction(amount) -> Float
+      value = amount.to_f()
+      return 0.0 if value < 0.0
+      return 1.0 if value > 1.0
+      value
+    end
+
+    # An RGB color from channel values, rounded and held between 0 and 255.
+    def self.from_rgb(values: Array) -> TerminalPaint::Color
+      channels = values.map() do |value|
+        rounded = value.to_f().round()
+        rounded < 0 ? 0 : (rounded > 255 ? 255 : rounded)
+      end
+      TerminalPaint::Color.new(nil, channels)
+    end
+
+    # An RGB color from hue, saturation and lightness, each 0.0 to 1.0.
+    def self.from_hsl(hue: Float, saturation: Float, lightness: Float) -> TerminalPaint::Color
+      high = lightness < 0.5 ? lightness * (1.0 + saturation) : lightness + saturation - lightness * saturation
+      low = 2.0 * lightness - high
+      channels = [hue + 1.0 / 3.0, hue, hue - 1.0 / 3.0].map() do |part|
+        part += 1.0 if part < 0.0
+        part -= 1.0 if part > 1.0
+        value = if part < 1.0 / 6.0
+                  low + (high - low) * 6.0 * part
+                elsif part < 0.5
+                  high
+                elsif part < 2.0 / 3.0
+                  low + (high - low) * (2.0 / 3.0 - part) * 6.0
+                else
+                  low
+                end
+        value * 255.0
+      end
+      TerminalPaint::Color.from_rgb(channels)
+    end
+
+    # CIE L*a*b* of an RGB value (D65 white), where steps look even to the eye.
+    def self.to_lab(rgb: Array) -> Array[Float]
+      linear = rgb.map() do |value|
+        part = value / 255.0
+        part <= 0.04045 ? part / 12.92 : pow((part + 0.055) / 1.055, 2.4)
+      end
+      red, green, blue = linear
+      x = (0.4124564 * red + 0.3575761 * green + 0.1804375 * blue) / 0.95047
+      y = 0.2126729 * red + 0.7151522 * green + 0.0721750 * blue
+      z = (0.0193339 * red + 0.1191920 * green + 0.9503041 * blue) / 1.08883
+      fx, fy, fz = [x, y, z].map() do |t| t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16.0 / 116.0 end
+      [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    end
+
+    # The RGB value of a CIE L*a*b* color.
+    def self.from_lab(lab: Array) -> TerminalPaint::Color
+      fy = (lab[0] + 16.0) / 116.0
+      fx = fy + lab[1] / 500.0
+      fz = fy - lab[2] / 200.0
+      x, y, z = [fx, fy, fz].map() do |f|
+        cube = f * f * f
+        cube > 0.008856 ? cube : (f - 16.0 / 116.0) / 7.787
+      end
+      x *= 0.95047
+      z *= 1.08883
+      linear = [3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+                -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+                0.0556434 * x - 0.2040259 * y + 1.0572252 * z]
+      TerminalPaint::Color.from_rgb(linear.map() do |part|
+        part = 0.0 if part < 0.0
+        value = part <= 0.0031308 ? 12.92 * part : 1.055 * pow(part, 1.0 / 2.4) - 0.055
+        value * 255.0
+      end)
+    end
+
+    # The color `t` (0.0 to 1.0) of the way from `a` to `b`, blended in L*a*b*.
+    def self.mix(a: TerminalPaint::Color, b: TerminalPaint::Color, t: Float) -> TerminalPaint::Color
+      from = TerminalPaint::Color.to_lab(a.rgb_value())
+      to = TerminalPaint::Color.to_lab(b.rgb_value())
+      TerminalPaint::Color.from_lab([0, 1, 2].map() do |channel| from[channel] + (to[channel] - from[channel]) * t end)
+    end
 
     ## A color from `spec`: an ANSI number from 0 to 255 (as an Int or a String such as
     ## `"205"`), a hex RGB string (`"#ff8800"` or `"#f80"`), or a `TerminalPaint::Color`.
@@ -389,6 +650,7 @@ module TerminalPaint
     ## ```
     def sgr(profile: Symbol, background: Bool) -> String
       return "" if profile == :none
+      return @choices[profile.to_s()].sgr(profile, background) if @choices != nil
       if profile == :true_color && @rgb != nil
         lead = background ? "48" : "38"
         return "#{lead};2;#{@rgb[0]};#{@rgb[1]};#{@rgb[2]}"
@@ -406,6 +668,119 @@ module TerminalPaint
       lead = background ? "48" : "38"
       "#{lead};5;#{index}"
     end
+
+    ## The SGR parameters that make this the color of underlines (SGR 58) under `profile`.
+    ## There's no 16-color form, so `:ansi` uses the palette number of the nearest basic
+    ## color.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint::Color.parse("#ff8700").underline_sgr(:ansi256)   # => "58;5;208"
+    ## ```
+    def underline_sgr(profile: Symbol) -> String
+      return "" if profile == :none
+      return @choices[profile.to_s()].underline_sgr(profile) if @choices != nil
+      return "58;2;#{@rgb[0]};#{@rgb[1]};#{@rgb[2]}" if profile == :true_color && @rgb != nil
+      index = @index
+      index = TerminalPaint::Color.nearest_256(@rgb) if index == nil
+      if profile == :ansi && index >= 16
+        index = TerminalPaint::Color.nearest_16(TerminalPaint::Color.palette(index))
+      end
+      "58;5;#{index}"
+    end
+  end
+
+  # The 16 basic colors, which the terminal's theme draws its own way.
+  BLACK = TerminalPaint::Color.new(0, nil)
+  RED = TerminalPaint::Color.new(1, nil)
+  GREEN = TerminalPaint::Color.new(2, nil)
+  YELLOW = TerminalPaint::Color.new(3, nil)
+  BLUE = TerminalPaint::Color.new(4, nil)
+  MAGENTA = TerminalPaint::Color.new(5, nil)
+  CYAN = TerminalPaint::Color.new(6, nil)
+  WHITE = TerminalPaint::Color.new(7, nil)
+  BRIGHT_BLACK = TerminalPaint::Color.new(8, nil)
+  BRIGHT_RED = TerminalPaint::Color.new(9, nil)
+  BRIGHT_GREEN = TerminalPaint::Color.new(10, nil)
+  BRIGHT_YELLOW = TerminalPaint::Color.new(11, nil)
+  BRIGHT_BLUE = TerminalPaint::Color.new(12, nil)
+  BRIGHT_MAGENTA = TerminalPaint::Color.new(13, nil)
+  BRIGHT_CYAN = TerminalPaint::Color.new(14, nil)
+  BRIGHT_WHITE = TerminalPaint::Color.new(15, nil)
+
+  ## `steps` colors spread evenly from the first of `colors` to the last, through the others
+  ## in order, blended so the steps look even (in CIE L*a*b*). For gradients.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_paint"
+  ##
+  ## TerminalPaint.blend_1d(3, "#000000", "#ffffff").map() do |color| color.hex() end   # => ["#000000", "#777777", "#ffffff"]
+  ## ```
+  def self.blend_1d(steps: Int, *colors) -> Array[TerminalPaint::Color]
+    raise ArgumentError.new("blend_1d needs at least one color") if colors.empty?()
+    stops = colors.map() do |color| TerminalPaint::Color.parse(color) end
+    return [] if steps <= 0
+    return Array.new(steps, stops[0]) if stops.length() == 1
+    (0...steps).map() do |step|
+      position = steps == 1 ? 0.0 : step.to_f() / (steps - 1) * (stops.length() - 1)
+      segment = [position.floor(), stops.length() - 2].min()
+      TerminalPaint::Color.mix(stops[segment], stops[segment + 1], position - segment)
+    end
+  end
+
+  ## A `height` by `width` grid of colors (an Array of rows) blending `colors` across it at
+  ## `angle` degrees: 0 runs left to right, 90 top to bottom.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_paint"
+  ##
+  ## grid = TerminalPaint.blend_2d(3, 2, 90, "#000000", "#ffffff")
+  ## grid.map() do |row| row.map() do |color| color.hex() end end   # => [["#000000", "#000000", "#000000"], ["#ffffff", "#ffffff", "#ffffff"]]
+  ## ```
+  def self.blend_2d(width: Int, height: Int, angle, *colors) -> Array
+    raise ArgumentError.new("blend_2d needs at least one color") if colors.empty?()
+    stops = colors.map() do |color| TerminalPaint::Color.parse(color) end
+    return [] if width <= 0 || height <= 0
+    radians = angle.to_f() * Math.pi() / 180.0
+    across = Math.cos(radians)
+    down = Math.sin(radians)
+    project = TerminalPaint.projector(across, down)
+    corners = [[0, 0], [width - 1, 0], [0, height - 1], [width - 1, height - 1]].map() do |corner|
+      project.call(corner[0], corner[1])
+    end
+    low = corners.min()
+    span = corners.max() - low
+    gradient = TerminalPaint.blend_1d(256, *stops)
+    (0...height).map() do |y|
+      (0...width).map() do |x|
+        t = span < 0.000001 ? 0.0 : (project.call(x, y) - low) / span
+        gradient[(t * 255.0).round()]
+      end
+    end
+  end
+
+  # How far along (`across`, `down`) the point (x, y) lies.
+  def self.projector(across: Float, down: Float)
+    def project(x: Int, y: Int) -> Float = x * across + y * down
+    project
+  end
+
+  ## A chooser for colors that depend on the background: call it with a color for a light
+  ## background and one for a dark one, and it returns the one for `dark`. Pass
+  ## `TerminalPaint.dark_background?()` or the answer of `has_dark_background?`.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_paint"
+  ##
+  ## pick = TerminalPaint.light_dark(true)
+  ## pick.call("#333333", "#eeeeee").hex()   # => "#eeeeee"
+  ## ```
+  def self.light_dark(dark: Bool)
+    def choose(light, dark_color) -> TerminalPaint::Color
+      dark ? TerminalPaint::Color.parse(dark_color) : TerminalPaint::Color.parse(light)
+    end
+    choose
   end
 
   ## The characters a `Style` draws a border with. Use one of the predefined borders, or
@@ -524,6 +899,12 @@ module TerminalPaint
     ATTRIBUTES = {"bold": "1", "faint": "2", "italic": "3", "underline": "4", "blink": "5",
                   "reverse": "7", "strikethrough": "9"}
 
+    # SGR parameters for each underline style.
+    UNDERLINES = {"none": "", "single": "4", "double": "4:2", "curly": "4:3", "dotted": "4:4", "dashed": "4:5"}
+
+    ## Give `tab_width` this to leave tabs as they are.
+    KEEP_TABS = -1
+
     def initialize(settings: Hash = {})
       @settings = settings
     end
@@ -614,12 +995,237 @@ module TerminalPaint
       self.with({"border_background": TerminalPaint.sides(colors.map() do |color| TerminalPaint::Color.parse(color) end)})
     end
 
+    ## The color of one side of the border, keeping the others.
+    def border_top_foreground(color) = self.with({"border_foreground": self.edge_color("border_foreground", 0, color)})
+    def border_right_foreground(color) = self.with({"border_foreground": self.edge_color("border_foreground", 1, color)})
+    def border_bottom_foreground(color) = self.with({"border_foreground": self.edge_color("border_foreground", 2, color)})
+    def border_left_foreground(color) = self.with({"border_foreground": self.edge_color("border_foreground", 3, color)})
+
+    ## The background of one side of the border, keeping the others.
+    def border_top_background(color) = self.with({"border_background": self.edge_color("border_background", 0, color)})
+    def border_right_background(color) = self.with({"border_background": self.edge_color("border_background", 1, color)})
+    def border_bottom_background(color) = self.with({"border_background": self.edge_color("border_background", 2, color)})
+    def border_left_background(color) = self.with({"border_background": self.edge_color("border_background", 3, color)})
+
+    def edge_color(name: String, side: Int, color) -> Array
+      values = (@settings[name] || [nil, nil, nil, nil]).dup()
+      values[side] = color == nil ? nil : TerminalPaint::Color.parse(color)
+      values
+    end
+
+    ## Colors the border with a gradient through `colors`, going clockwise from the top left
+    ## corner. Takes the place of `border_foreground`.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint::Style.new().border(TerminalPaint::Border.rounded()).border_foreground_blend("#ff5f87", "#5fafff")
+    ## ```
+    def border_foreground_blend(*colors)
+      raise ArgumentError.new("border_foreground_blend needs at least two colors") if colors.length() < 2
+      self.with({"border_foreground_blend": colors.map() do |color| TerminalPaint::Color.parse(color) end})
+    end
+
+    ## How underlines are drawn: `:single`, `:double`, `:curly`, `:dotted` or `:dashed` turns
+    ## the underline on in that style (SGR 4:n, where the terminal supports it), and `:none`
+    ## turns it off.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint.use_profile(:ansi256)
+    ## TerminalPaint::Style.new().underline_style(:curly).render("typo")   # => "\x1b[4:3mtypo\x1b[0m"
+    ## TerminalPaint.use_profile(nil)
+    ## ```
+    def underline_style(kind: Symbol)
+      unless UNDERLINES.has_key?(kind.to_s())
+        raise ArgumentError.new("an underline style is :single, :double, :curly, :dotted, :dashed or :none")
+      end
+      self.with({"underline_style": kind})
+    end
+
+    ## The color of the underline (SGR 58), as anything `TerminalPaint::Color.parse` takes.
+    def underline_color(color) = self.with({"underline_color": color == nil ? nil : TerminalPaint::Color.parse(color)})
+
+    ## Whether the spaces between words are underlined too (they are by default).
+    def underline_spaces(on: Bool = true) = self.with({"underline_spaces": on})
+
+    ## Whether the spaces between words are struck through too (they are by default).
+    def strikethrough_spaces(on: Bool = true) = self.with({"strikethrough_spaces": on})
+
+    ## Makes the text a link to `url` (OSC 8) in terminals that support them; others show
+    ## the text alone. Each line of the block links on its own, so wrapping keeps the link.
+    ## `params` are OSC 8 parameters, such as `"id=nav"`.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint.use_profile(:none)
+    ## TerminalPaint::Style.new().hyperlink("https://rolld6.codes").render("d6")   # => "\x1b]8;;https://rolld6.codes\x1b\\d6\x1b]8;;\x1b\\"
+    ## TerminalPaint.use_profile(nil)
+    ## ```
+    def hyperlink(url, params: String = "")
+      return self.with({"hyperlink": nil}) if url == nil
+      self.with({"hyperlink": [url.to_s(), params]})
+    end
+
+    ## A function applied to the text before anything else, such as one that capitalizes it.
+    ## Give a callable, or a block.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## shout = TerminalPaint::Style.new().transform() do |text| text.upcase() end
+    ## shout.render("hey")   # => "HEY"
+    ## ```
+    def transform(callable = nil, &block)
+      self.with({"transform": callable != nil ? callable : block})
+    end
+
+    ## The character padding is drawn with (a space by default).
+    def padding_char(char: String) = self.with({"padding_char": char})
+
+    ## The character margins are drawn with (a space by default).
+    def margin_char(char: String) = self.with({"margin_char": char})
+
+    ## The background behind the margins (none by default, unlike padding, which takes the
+    ## style's background).
+    def margin_background(color) = self.with({"margin_background": color == nil ? nil : TerminalPaint::Color.parse(color)})
+
     ## Renders on one line: newlines are dropped, and padding, margins, the border and the
     ## width are ignored. For styling a word inside a sentence.
     def inline(on: Bool = true) = self.with({"inline": on})
 
-    ## The columns a tab becomes (4 by default).
+    ## The columns a tab becomes (4 by default). 0 removes tabs, and `TerminalPaint::Style::KEEP_TABS`
+    ## leaves them as they are.
     def tab_width(n: Int) = self.with({"tab_width": n})
+
+    ## Gives the style its own text, which `render` draws before any parts it is given, and
+    ## which `to_s` draws alone.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint::Style.new().set_string("Hello,").render("world")   # => "Hello, world"
+    ## ```
+    def set_string(*parts) = self.with({"value": parts.map() do |part| part.to_s() end.join(" ")})
+
+    ## The style's own text (see `set_string`); "" when it has none.
+    def value() -> String = @settings["value"] || ""
+
+    def to_s() -> String = self.render()
+
+    ## A copy without the named settings, as if they were never set.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_paint"
+    ##
+    ## TerminalPaint::Style.new().bold().padding(1).unset("bold", "padding").render("x")   # => "x"
+    ## ```
+    def unset(*names) -> TerminalPaint::Style
+      settings = @settings.dup()
+      names.each() do |name| settings.delete(name.to_s()) end
+      TerminalPaint::Style.new(settings)
+    end
+
+    def unset_bold() = self.unset("bold")
+    def unset_faint() = self.unset("faint")
+    def unset_italic() = self.unset("italic")
+    def unset_underline() = self.unset("underline")
+    def unset_blink() = self.unset("blink")
+    def unset_reverse() = self.unset("reverse")
+    def unset_strikethrough() = self.unset("strikethrough")
+    def unset_underline_style() = self.unset("underline_style")
+    def unset_underline_color() = self.unset("underline_color")
+    def unset_underline_spaces() = self.unset("underline_spaces")
+    def unset_strikethrough_spaces() = self.unset("strikethrough_spaces")
+    def unset_hyperlink() = self.unset("hyperlink")
+    def unset_foreground() = self.unset("foreground")
+    def unset_background() = self.unset("background")
+    def unset_padding() = self.unset("padding")
+    def unset_padding_top() = self.with({"padding": self.edge("padding", 0, 0)})
+    def unset_padding_right() = self.with({"padding": self.edge("padding", 1, 0)})
+    def unset_padding_bottom() = self.with({"padding": self.edge("padding", 2, 0)})
+    def unset_padding_left() = self.with({"padding": self.edge("padding", 3, 0)})
+    def unset_padding_char() = self.unset("padding_char")
+    def unset_margin() = self.unset("margin")
+    def unset_margin_top() = self.with({"margin": self.edge("margin", 0, 0)})
+    def unset_margin_right() = self.with({"margin": self.edge("margin", 1, 0)})
+    def unset_margin_bottom() = self.with({"margin": self.edge("margin", 2, 0)})
+    def unset_margin_left() = self.with({"margin": self.edge("margin", 3, 0)})
+    def unset_margin_char() = self.unset("margin_char")
+    def unset_margin_background() = self.unset("margin_background")
+    def unset_width() = self.unset("width")
+    def unset_height() = self.unset("height")
+    def unset_max_width() = self.unset("max_width")
+    def unset_max_height() = self.unset("max_height")
+    def unset_align() = self.unset("align")
+    def unset_align_vertical() = self.unset("align_vertical")
+    def unset_border() = self.unset("border", "border_sides")
+    def unset_border_foreground() = self.unset("border_foreground")
+    def unset_border_background() = self.unset("border_background")
+    def unset_border_foreground_blend() = self.unset("border_foreground_blend")
+    def unset_inline() = self.unset("inline")
+    def unset_tab_width() = self.unset("tab_width")
+    def unset_transform() = self.unset("transform")
+    def unset_string() = self.unset("value")
+
+    def get_bold() -> Bool = @settings["bold"] == true
+    def get_faint() -> Bool = @settings["faint"] == true
+    def get_italic() -> Bool = @settings["italic"] == true
+    def get_underline() -> Bool = @settings["underline"] == true || (@settings["underline_style"] != nil && @settings["underline_style"] != :none)
+    def get_blink() -> Bool = @settings["blink"] == true
+    def get_reverse() -> Bool = @settings["reverse"] == true
+    def get_strikethrough() -> Bool = @settings["strikethrough"] == true
+    def get_underline_style() -> Symbol = @settings["underline_style"] || (@settings["underline"] == true ? :single : :none)
+    def get_underline_color() = @settings["underline_color"]
+    def get_underline_spaces() -> Bool = @settings["underline_spaces"] != false
+    def get_strikethrough_spaces() -> Bool = @settings["strikethrough_spaces"] != false
+    ## The link's URL, or nil.
+    def get_hyperlink() = @settings["hyperlink"] == nil ? nil : @settings["hyperlink"][0]
+    def get_foreground() = @settings["foreground"]
+    def get_background() = @settings["background"]
+    ## [top, right, bottom, left].
+    def get_padding() -> Array = @settings["padding"] || [0, 0, 0, 0]
+    def get_padding_top() -> Int = self.get_padding()[0]
+    def get_padding_right() -> Int = self.get_padding()[1]
+    def get_padding_bottom() -> Int = self.get_padding()[2]
+    def get_padding_left() -> Int = self.get_padding()[3]
+    def get_padding_char() -> String = @settings["padding_char"] || " "
+    def get_margin() -> Array = @settings["margin"] || [0, 0, 0, 0]
+    def get_margin_top() -> Int = self.get_margin()[0]
+    def get_margin_right() -> Int = self.get_margin()[1]
+    def get_margin_bottom() -> Int = self.get_margin()[2]
+    def get_margin_left() -> Int = self.get_margin()[3]
+    def get_margin_char() -> String = @settings["margin_char"] || " "
+    def get_margin_background() = @settings["margin_background"]
+    def get_width() = @settings["width"]
+    def get_height() = @settings["height"]
+    def get_max_width() = @settings["max_width"]
+    def get_max_height() = @settings["max_height"]
+    def get_align() -> Float = @settings["align"] || 0.0
+    def get_align_vertical() -> Float = @settings["align_vertical"] || 0.0
+    def get_border() = @settings["border"]
+    ## Which sides have a border, as [top, right, bottom, left].
+    def get_border_sides() -> Array = @settings["border"] == nil ? [false, false, false, false] : @settings["border_sides"]
+    def get_border_foreground() -> Array = @settings["border_foreground"] || [nil, nil, nil, nil]
+    def get_border_background() -> Array = @settings["border_background"] || [nil, nil, nil, nil]
+    def get_border_foreground_blend() = @settings["border_foreground_blend"]
+    def get_inline() -> Bool = @settings["inline"] == true
+    def get_tab_width() -> Int = @settings["tab_width"] || 4
+    def get_transform() = @settings["transform"]
+
+    ## Columns the padding adds across (left and right), and lines it adds down.
+    def get_horizontal_padding() -> Int = self.get_padding_left() + self.get_padding_right()
+    def get_vertical_padding() -> Int = self.get_padding_top() + self.get_padding_bottom()
+
+    ## Columns the margins add across, and lines they add down.
+    def get_horizontal_margins() -> Int = self.get_margin_left() + self.get_margin_right()
+    def get_vertical_margins() -> Int = self.get_margin_top() + self.get_margin_bottom()
+
+    ## Columns the border adds across, and lines it adds down.
+    def get_horizontal_border_size() -> Int = self.border_size(1) + self.border_size(3)
+    def get_vertical_border_size() -> Int = self.border_size(0) + self.border_size(2)
 
     ## A copy that takes the settings this style doesn't set from `other`.
     ##
@@ -664,15 +1270,47 @@ module TerminalPaint
     end
 
     # The SGR sequence that starts the text's look, or "" when it has none.
-    def text_sequence(profile: Symbol) -> String
+    # `skip` names attributes to leave out, for the spaces between words.
+    def text_sequence(profile: Symbol, skip: Array = []) -> String
       return "" if profile == :none
       parts = []
-      ATTRIBUTES.each() do |name, code| parts.push(code) if @settings[name] == true end
+      underline_kind = @settings["underline_style"]
+      ATTRIBUTES.each() do |name, code|
+        next if skip.include?(name) || @settings[name] != true
+        next if name == "underline" && underline_kind != nil
+        parts.push(code)
+      end
+      if underline_kind != nil && underline_kind != :none && !skip.include?("underline")
+        parts.push(UNDERLINES[underline_kind.to_s()])
+      end
       foreground = @settings["foreground"]
       background = @settings["background"]
+      underline_color = @settings["underline_color"]
       parts.push(foreground.sgr(profile, false)) if foreground != nil
       parts.push(background.sgr(profile, true)) if background != nil
+      parts.push(underline_color.underline_sgr(profile)) if underline_color != nil && self.get_underline()
       parts.empty?() ? "" : "\e[#{parts.join(";")}m"
+    end
+
+    # The attributes the spaces between words leave out.
+    def space_skips() -> Array
+      skips = []
+      skips.push("underline") if self.get_underline() && !self.get_underline_spaces()
+      skips.push("strikethrough") if self.get_strikethrough() && !self.get_strikethrough_spaces()
+      skips
+    end
+
+    # One line of text styled: painted with `start`, its spaces with `space_start` when the
+    # spaces look different, and linked when the style has a hyperlink.
+    def paint_line(line: String, start: String, space_start) -> String
+      painted = if space_start == nil
+                  TerminalPaint::Style.paint(line, start)
+                else
+                  line.split(" ", -1).map() do |word| TerminalPaint::Style.paint(word, start) end.join(TerminalPaint::Style.paint(" ", space_start))
+                end
+      link = @settings["hyperlink"]
+      return painted if link == nil || line == ""
+      "\e]8;#{link[1]};#{link[0]}\e\\" + painted + LINK_END
     end
 
     # Wraps `text` in `start` and a reset, starting again after any reset inside it,
@@ -691,13 +1329,20 @@ module TerminalPaint
     ## box.render("one two three")   # => "+-------+\n| one   |\n| two   |\n| three |\n+-------+"
     ## ```
     def render(*parts) -> String
+      parts = [@settings["value"]] + parts if @settings["value"] != nil
       text = parts.map() do |part| part.to_s() end.join(" ")
+      transform = @settings["transform"]
+      text = transform.call(text).to_s() if transform != nil
       profile = TerminalPaint.profile()
-      text = text.gsub("\r\n", "\n").gsub("\t", " " * (@settings["tab_width"] || 4))
+      text = text.gsub("\r\n", "\n")
+      tabs = self.get_tab_width()
+      text = text.gsub("\t", " " * tabs) if tabs >= 0
       start = self.text_sequence(profile)
+      skips = self.space_skips()
+      space_start = skips.empty?() ? nil : self.text_sequence(profile, skips)
       if @settings["inline"] == true
         text = text.gsub("\n", "")
-        return self.finish([TerminalPaint::Style.paint(text, start)])
+        return self.finish([self.paint_line(text, start, space_start)])
       end
       padding = @settings["padding"] || [0, 0, 0, 0]
       width = @settings["width"]
@@ -716,21 +1361,22 @@ module TerminalPaint
 
       # Spaces for padding and alignment get the background, nothing else.
       background = @settings["background"]
-      space_start = background == nil || profile == :none ? "" : "\e[#{background.sgr(profile, true)}m"
-      spaces = TerminalPaint::Style.spacer(space_start)
+      whitespace = background == nil || profile == :none ? "" : "\e[#{background.sgr(profile, true)}m"
+      spaces = TerminalPaint::Style.spacer(whitespace, " ")
+      pad = TerminalPaint::Style.spacer(whitespace, self.get_padding_char())
 
       # Style each line, then align it across the inner width.
       position = @settings["align"] || 0.0
       lines = lines.map() do |line|
         gap = [inner - TerminalPaint.width(line), 0].max()
         before, after = TerminalPaint.split(gap, position)
-        spaces.call(before) + TerminalPaint::Style.paint(line, start) + spaces.call(after)
+        spaces.call(before) + self.paint_line(line, start, space_start) + spaces.call(after)
       end
 
       # Padding, then the height.
-      lines = lines.map() do |line| spaces.call(padding[3]) + line + spaces.call(padding[1]) end
+      lines = lines.map() do |line| pad.call(padding[3]) + line + pad.call(padding[1]) end
       full = inner + padding[1] + padding[3]
-      blank = spaces.call(full)
+      blank = pad.call(full)
       lines = Array.new(padding[0], blank) + lines + Array.new(padding[2], blank)
       height = @settings["height"]
       if height != nil && lines.length() < height
@@ -742,11 +1388,12 @@ module TerminalPaint
       self.finish(self.add_margin(lines))
     end
 
-    # A function that makes `n` spaces in the whitespace style.
-    def self.spacer(start: String)
+    # A function that makes `n` columns of `char` in the whitespace style.
+    def self.spacer(start: String, char: String)
       def make(n: Int) -> String
         return "" if n <= 0
-        start == "" ? " " * n : start + " " * n + RESET
+        run = TerminalPaint::Style.run(char, n)
+        start == "" ? run : start + run + RESET
       end
       make
     end
@@ -773,6 +1420,8 @@ module TerminalPaint
         codes.empty?() ? "" : "\e[#{codes.join(";")}m"
       end
       top, right, bottom, left = sides
+      blend = @settings["border_foreground_blend"]
+      return self.blended_border(lines, width, profile, blend, backgrounds) if blend != nil
       out = []
       if top
         line = TerminalPaint::Style.run(border.top(), width)
@@ -795,14 +1444,73 @@ module TerminalPaint
       out
     end
 
+    # The border drawn one character at a time, each colored from a gradient through
+    # `blend` that runs clockwise from the top left corner.
+    def blended_border(lines: Array, width: Int, profile: Symbol, blend: Array, backgrounds: Array) -> Array
+      border = @settings["border"]
+      top, right, bottom, left = @settings["border_sides"]
+      top_chars = []
+      if top
+        top_chars.push(border.top_left()) if left
+        top_chars = top_chars + TerminalPaint::Style.chars(TerminalPaint::Style.run(border.top(), width))
+        top_chars.push(border.top_right()) if right
+      end
+      bottom_chars = []
+      if bottom
+        bottom_chars.push(border.bottom_left()) if left
+        bottom_chars = bottom_chars + TerminalPaint::Style.chars(TerminalPaint::Style.run(border.bottom(), width))
+        bottom_chars.push(border.bottom_right()) if right
+      end
+      right_count = right ? lines.length() : 0
+      left_count = left ? lines.length() : 0
+      total = top_chars.length() + right_count + bottom_chars.length() + left_count
+      colors = TerminalPaint.blend_1d([total, 1].max(), *blend)
+
+      # Paints one border character with the color at `slot` around the border.
+      def cell(char: String, slot: Int, side: Int) -> String
+        codes = [colors[slot].sgr(profile, false)]
+        codes.push(backgrounds[side].sgr(profile, true)) if backgrounds[side] != nil
+        codes = codes.reject() do |code| code == "" end
+        codes.empty?() ? char : "\e[#{codes.join(";")}m" + char + RESET
+      end
+
+      out = []
+      out.push(top_chars.map_with_index() do |char, index| cell(char, index, 0) end.join("")) if top
+      lines.each_with_index() do |line, row|
+        framed = line
+        framed = cell(border.left(), total - 1 - row, 3) + framed if left
+        framed = framed + cell(border.right(), top_chars.length() + row, 1) if right
+        out.push(framed)
+      end
+      if bottom
+        last = top_chars.length() + right_count + bottom_chars.length() - 1
+        out.push(bottom_chars.map_with_index() do |char, index| cell(char, last - index, 2) end.join(""))
+      end
+      out
+    end
+
+    # The characters of `text`, which has no escapes.
+    def self.chars(text: String) -> Array[String]
+      chars = []
+      text.each_char() do |char| chars.push(char) end
+      chars
+    end
+
     def add_margin(lines: Array) -> Array
       margin = @settings["margin"]
       return lines if margin == nil
       width = 0
       lines.each() do |line| width = [width, TerminalPaint.width(line)].max() end
       full = width + margin[1] + margin[3]
-      lines = lines.map() do |line| " " * margin[3] + line + " " * margin[1] end
-      Array.new(margin[0], " " * full) + lines + Array.new(margin[2], " " * full)
+      background = @settings["margin_background"]
+      profile = TerminalPaint.profile()
+      start = background == nil || profile == :none ? "" : "\e[#{background.sgr(profile, true)}m"
+      fill = TerminalPaint::Style.spacer(start, self.get_margin_char())
+      lines = lines.map() do |line|
+        line = line + " " * (width - TerminalPaint.width(line))
+        fill.call(margin[3]) + line + fill.call(margin[1])
+      end
+      Array.new(margin[0], fill.call(full)) + lines + Array.new(margin[2], fill.call(full))
     end
 
     def finish(lines: Array) -> String
@@ -905,3 +1613,5 @@ end
 
 require "./terminal_paint/table"
 require "./terminal_paint/list"
+require "./terminal_paint/ranges"
+require "./terminal_paint/canvas"
