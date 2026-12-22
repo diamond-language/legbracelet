@@ -2,7 +2,8 @@ module TerminalWidgets
   ## A list to pick from, page by page, with a title, a status line and help. Items are
   ## Strings, or Hashes with a `"title"` and a `"description"`. Up and down (`k`, `j`) move,
   ## left and right (`h`, `l`) change page, home and end (`g`, `G`) jump, and `/` filters:
-  ## type to narrow the list, enter to keep the filter, escape to drop it.
+  ## type to narrow the list, enter to keep the filter, escape to drop it. Letters of the
+  ## filter are underlined where they match.
   ##
   ## ```ruby
   ## require_cut "terminal_widgets"
@@ -25,6 +26,19 @@ module TerminalWidgets
       @term = ""
       @show_help = true
       @show_descriptions = true
+      @show_title = true
+      @show_status = true
+      @show_pagination = true
+      @filtering_enabled = true
+      @filter_mode = :slash
+      @filter_func = nil
+      @infinite = false
+      @delegate = nil
+      @now = 0.0
+      @status_message = nil
+      @status_until = 0.0
+      @status_lifetime = 1.0
+      @spinner = nil
       @noun = ["item", "items"]
       @pages = TerminalWidgets::Paginator.new(1)
       @help = TerminalWidgets::Help.new()
@@ -32,6 +46,7 @@ module TerminalWidgets
       @selected_style = TerminalPaint::Style.new().foreground(TerminalPaint.adaptive("#ee6ff8", "#ee6ff8"))
       @description_style = TerminalPaint::Style.new().faint()
       @status_style = TerminalPaint::Style.new().faint()
+      @match_style = TerminalPaint::Style.new().underline()
       @up = TerminalWidgets::Binding.new(["up", "k"], "↑/k", "up")
       @down = TerminalWidgets::Binding.new(["down", "j"], "↓/j", "down")
       @top = TerminalWidgets::Binding.new(["home", "g"], "g/home", "go to start")
@@ -49,6 +64,23 @@ module TerminalWidgets
     def extra_keys(bindings: Array)
       @extra = bindings
       self
+    end
+
+    ## The list's own bindings by name, to change or disable: `"up"`, `"down"`, `"top"`,
+    ## `"bottom"`, `"filter"`, `"clear_filter"`, `"accept_filter"`, `"cancel_filter"` and
+    ## `"help"`. A disabled binding does nothing and leaves help.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## list = TerminalWidgets::List.new(["a", "b"], 20, 8)
+    ## list.key_map()["filter"].enable(false)
+    ## list.update("/")   # => false
+    ## ```
+    def key_map() -> Hash
+      {"up": @up, "down": @down, "top": @top, "bottom": @bottom, "filter": @start_filter,
+       "clear_filter": @clear_filter, "accept_filter": @accept_filter, "cancel_filter": @cancel_filter,
+       "help": @toggle_help}
     end
 
     def title(text: String)
@@ -72,11 +104,98 @@ module TerminalWidgets
       self.layout()
     end
 
+    ## Shows the title line (on by default). The filter still shows there while filtering.
+    def show_title(on: Bool)
+      @show_title = on
+      self.layout()
+    end
+
+    ## Shows the status line, with the count and status messages (on by default).
+    def show_status_bar(on: Bool)
+      @show_status = on
+      self.layout()
+    end
+
+    ## Shows the page dots when there's more than one page (on by default).
+    def show_pagination(on: Bool)
+      @show_pagination = on
+      self.layout()
+    end
+
+    ## Lets `/` filter the list (on by default).
+    def filtering_enabled(on: Bool)
+      @filtering_enabled = on
+      @start_filter.enable(on)
+      self
+    end
+
+    ## `:slash` (the default) starts filtering with `/`. `:live` starts it with any letter
+    ## typed, so typing narrows the list at once; then `j` and `k` type rather than move,
+    ## and up and down move.
+    def filter_mode(mode: Symbol)
+      raise ArgumentError.new("a filter mode is :slash or :live") unless mode == :slash || mode == :live
+      @filter_mode = mode
+      self
+    end
+
+    ## Filters with `callable` instead: it takes the term and the items' titles, and returns
+    ## the matches in the order to show them, each the index of a title, or `[index,
+    ## positions]` with the positions of the characters that matched, to underline them.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## def starts_with(term: String, titles: Array) -> Array
+    ##   found = []
+    ##   titles.each_with_index() do |title, index| found.push(index) if title.start_with?(term) end
+    ##   found
+    ## end
+    ## list = TerminalWidgets::List.new(["ab", "ba"], 20, 8).filter_func(starts_with)
+    ## ["/", "b", "enter"].each() do |key| list.update(key) end
+    ## list.visible()   # => ["ba"]
+    ## ```
+    def filter_func(callable)
+      @filter_func = callable
+      self.layout()
+    end
+
+    ## Moving past the last item goes to the first, and before the first to the last.
+    def infinite_scrolling(on: Bool = true)
+      @infinite = on
+      self
+    end
+
+    ## Draws items with `delegate` instead of as a title and a description. It needs
+    ## `height()` (the lines an item takes), `spacing()` (blank lines after one) and
+    ## `render(item, index, selected, width)`, which returns the item's lines as a String.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## class Compact
+    ##   def height() -> Int = 1
+    ##   def spacing() -> Int = 0
+    ##   def render(item, index: Int, selected: Bool, width: Int) -> String = (selected ? "* " : "  ") + item.to_s()
+    ## end
+    ## list = TerminalWidgets::List.new(["a", "b"], 10, 6).item_delegate(Compact.new()).show_help(false)
+    ## list.view()   # => " List     \n2 items   \n          \n* a       \n  b       \n          "
+    ## ```
+    def item_delegate(drawer)
+      @delegate = drawer
+      self.layout()
+    end
+
     def styles(title: TerminalPaint::Style, selected: TerminalPaint::Style, description: TerminalPaint::Style, status: TerminalPaint::Style)
       @title_style = title
       @selected_style = selected
       @description_style = description
       @status_style = status
+      self
+    end
+
+    ## How the characters a filter matched look (underlined by default).
+    def match_style(style: TerminalPaint::Style)
+      @match_style = style
       self
     end
 
@@ -91,6 +210,52 @@ module TerminalWidgets
       @height = height
       self.layout()
     end
+
+    ## The time now, in seconds on any clock that only goes forward, for status messages, the
+    ## spinner and the filter's cursor.
+    def at(seconds)
+      @now = seconds.to_f()
+      @filter.at(@now)
+      self
+    end
+
+    ## Shows `text` in the status line for `seconds` (or the lifetime set with
+    ## `status_message_lifetime`, 1 second by default), as the time `at` gives passes.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## list = TerminalWidgets::List.new(["a"], 20, 6).at(10.0)
+    ## list.new_status_message("Saved")
+    ## list.status_message()            # => "Saved"
+    ## list.at(11.5).status_message()   # => nil
+    ## ```
+    def new_status_message(text: String, seconds = nil)
+      @status_message = text
+      @status_until = @now + (seconds == nil ? @status_lifetime : seconds.to_f())
+      self
+    end
+
+    def status_message_lifetime(seconds)
+      @status_lifetime = seconds.to_f()
+      self
+    end
+
+    ## The status message showing now, or nil.
+    def status_message() -> String | Nil = @status_message != nil && @now < @status_until ? @status_message : nil
+
+    ## Shows a spinner after the title, for work going on; it turns as `at` gives the time.
+    def start_spinner(spinner = nil)
+      @spinner = spinner == nil ? TerminalWidgets::Spinner.new(:dot) : spinner
+      self
+    end
+
+    def stop_spinner()
+      @spinner = nil
+      self
+    end
+
+    def spinning?() -> Bool = @spinner != nil
 
     def filtering?() -> Bool = @filtering
     def filter_term() -> String = @term
@@ -107,34 +272,52 @@ module TerminalWidgets
     def self.description_of(item) -> String = item.is_a?(Hash) ? (item["description"] || "").to_s() : ""
 
     # Whether every character of `term` appears in `text`, in order, ignoring case.
-    def self.matches?(text: String, term: String) -> Bool
-      haystack = text.downcase()
+    def self.matches?(text: String, term: String) -> Bool = TerminalWidgets::List.positions(text, term) != nil
+
+    # Where each character of `term` turns up in `text`, in order, ignoring case; nil when
+    # one doesn't.
+    def self.positions(text: String, term: String) -> Array | Nil
+      haystack = text.downcase().chars()
+      found = []
       position = 0
       term.downcase().each_char() do |char|
-        found = haystack.index(char, position)
-        return false if found == nil
-        position = found + 1
+        while position < haystack.length() && haystack[position] != char
+          position += 1
+        end
+        return nil if position >= haystack.length()
+        found.push(position)
+        position += 1
       end
-      true
+      found
     end
 
-    ## The items the filter lets through: those containing the term come first, then those
-    ## holding its letters in order.
-    def visible() -> Array
+    ## The filter's matches as `[item, positions]`, in the order shown: by default those
+    ## containing the term come first, then those holding its letters in order.
+    def ranks() -> Array
       term = @filtering ? @filter.value() : @term
-      return @items if term == ""
+      return @items.map() do |item| [item, []] end if term == ""
+      titles = @items.map() do |item| TerminalWidgets::List.title_of(item) end
+      if @filter_func != nil
+        return @filter_func.call(term, titles).map() do |rank|
+          rank.is_a?(Array) ? [@items[rank[0]], rank[1]] : [@items[rank], []]
+        end
+      end
       close = []
       loose = []
-      @items.each() do |item|
-        title = TerminalWidgets::List.title_of(item)
-        if title.downcase().include?(term.downcase())
-          close.push(item)
-        elsif TerminalWidgets::List.matches?(title, term)
-          loose.push(item)
+      titles.each_with_index() do |title, index|
+        at = title.downcase().index(term.downcase())
+        if at != nil
+          close.push([@items[index], (at...(at + term.length())).to_a()])
+          next
         end
+        positions = TerminalWidgets::List.positions(title, term)
+        loose.push([@items[index], positions]) if positions != nil
       end
       close + loose
     end
+
+    ## The items the filter lets through, in the order shown.
+    def visible() -> Array = self.ranks().map() do |rank| rank[0] end
 
     ## The item under the cursor, or nil when none shows.
     def selected()
@@ -152,13 +335,32 @@ module TerminalWidgets
       self
     end
 
-    # Lines each item takes, with the blank line after it.
-    def item_height() -> Int = @show_descriptions ? 3 : 2
+    # Moves the cursor `step` items, round the ends with infinite scrolling.
+    def move(step: Int)
+      count = self.visible().length()
+      return if count == 0
+      target = @cursor + step
+      target = (target % count + count) % count if @infinite
+      self.select(target)
+    end
 
-    # Lines left for items after the title, status, pager and help.
+    # Lines each item takes, with the blank lines after it.
+    def item_height() -> Int
+      return @delegate.height() + @delegate.spacing() if @delegate != nil
+      @show_descriptions ? 3 : 2
+    end
+
+    # Lines above the items: the title (or the filter), the status line and a blank line.
+    def header_lines() -> Int
+      lines = (@show_title || @filtering ? 1 : 0) + (@show_status ? 1 : 0)
+      lines > 0 ? lines + 1 : 0
+    end
+
+    # Sets how many items a page holds from the lines left after the header and footer.
     def layout()
-      chrome = 4 + (@show_help ? 2 : 0)
-      per_page = [(@height - chrome + 1) / self.item_height(), 1].max()
+      chrome = self.header_lines() + (@show_pagination ? 1 : 0) + (@show_help ? 2 : 0)
+      spacing = @delegate != nil ? @delegate.spacing() : 1
+      per_page = [(@height - chrome + spacing) / self.item_height(), 1].max()
       @pages.set_per_page(per_page)
       @pages.total_items(self.visible().length())
       self.select(@cursor)
@@ -166,15 +368,21 @@ module TerminalWidgets
 
     def update(key: String) -> Bool
       return self.update_filter(key) if @filtering
-      if @up.match?(key)
-        self.select(@cursor - 1)
+      live = @filtering_enabled && @filter_mode == :live && TerminalWidgets.printable?(key) && key != " "
+      if live
+        @filtering = true
+        @filter.set_value(key)
+        @cursor = 0
+        self.layout()
+      elsif @up.match?(key)
+        self.move(-1)
       elsif @down.match?(key)
-        self.select(@cursor + 1)
+        self.move(1)
       elsif @top.match?(key)
         self.select(0)
       elsif @bottom.match?(key)
         self.select(self.visible().length() - 1)
-      elsif @start_filter.match?(key)
+      elsif @filtering_enabled && @start_filter.match?(key)
         @filtering = true
         @filter.set_value(@term)
         self.layout()
@@ -187,21 +395,23 @@ module TerminalWidgets
       elsif @pages.update(key)
         @cursor = @pages.bounds(self.visible().length())[0]
       elsif TerminalWidgets.wheel(key) != 0
-        self.select(@cursor + TerminalWidgets.wheel(key))
+        self.move(TerminalWidgets.wheel(key))
       else
         return false
       end
       true
     end
 
-    ## Selects the item drawn on line `row` of the view (0 is the title line), as for a
-    ## mouse click: subtract the row the list starts at from the click's y. Returns whether
-    ## `row` was on an item.
+    ## Selects the item drawn on line `row` of the view (0 is the first line), as for a mouse
+    ## click: subtract the row the list starts at from the click's y. Returns whether `row`
+    ## was on an item.
     def click(row: Int) -> Bool
-      line = row - 3
+      line = row - self.header_lines()
       return false if @filtering || line < 0
-      index = @pages.bounds(self.visible().length())[0] + line / self.item_height()
-      return false if line % self.item_height() == self.item_height() - 1
+      height = self.item_height()
+      spacing = @delegate != nil ? @delegate.spacing() : 1
+      index = @pages.bounds(self.visible().length())[0] + line / height
+      return false if line % height >= height - spacing
       return false if index >= @pages.bounds(self.visible().length())[1]
       self.select(index)
       true
@@ -216,34 +426,57 @@ module TerminalWidgets
       elsif !@filter.update(key)
         return false
       end
+      @filtering = false if @filter_mode == :live && @filter.value() == "" && @filtering
       @cursor = 0
       self.layout()
       true
     end
 
+    # An item's title with the characters at `positions` drawn in the match style.
+    def highlight(title: String, positions: Array, style: TerminalPaint::Style) -> String
+      return style.render(title) if positions.empty?()
+      TerminalPaint.style_runes(title, positions, @match_style.inherit(style), style)
+    end
+
     def view() -> String
-      shown = self.visible()
+      ranks = self.ranks()
+      shown = ranks.map() do |rank| rank[0] end
       lines = []
       if @filtering
         lines.push(TerminalWidgets.fit(@filter.view(), @width))
-      else
-        lines.push(TerminalWidgets.fit(@title_style.render(@title), @width))
+      elsif @show_title
+        title = @title_style.render(@title)
+        title = title + " " + @spinner.at(@now) if @spinner != nil
+        lines.push(TerminalWidgets.fit(title, @width))
       end
-      noun = shown.length() == 1 ? @noun[0] : @noun[1]
-      status = "#{shown.length()} #{noun}"
-      status = status + " · “#{@term}”" if @term != "" && !@filtering
-      lines.push(TerminalWidgets.fit(@status_style.render(status), @width))
-      lines.push(" " * @width)
+      if @show_status
+        noun = shown.length() == 1 ? @noun[0] : @noun[1]
+        status = "#{shown.length()} #{noun}"
+        status = status + " · “#{@term}”" if @term != "" && !@filtering
+        message = self.status_message()
+        status = message if message != nil
+        lines.push(TerminalWidgets.fit(@status_style.render(status), @width))
+      end
+      lines.push(" " * @width) unless lines.empty?()
       start, finish = @pages.bounds(shown.length())
       if shown.empty?()
         lines.push(TerminalWidgets.fit(@status_style.render("No #{@noun[1]}."), @width))
       end
       (start...finish).each() do |index|
-        item = shown[index]
+        item, positions = ranks[index]
         chosen = index == @cursor
+        if @delegate != nil
+          block = TerminalPaint.lines(@delegate.render(item, index, chosen, @width))
+          @delegate.height().times() do |line|
+            lines.push(TerminalWidgets.fit(line < block.length() ? block[line] : "", @width))
+          end
+          @delegate.spacing().times() do lines.push(" " * @width) end
+          next
+        end
         marker = chosen ? "│ " : "  "
-        title = marker + TerminalWidgets::List.title_of(item)
-        lines.push(TerminalWidgets.fit(chosen ? @selected_style.render(title) : title, @width))
+        style = chosen ? @selected_style : TerminalPaint::Style.new()
+        title = style.render(marker) + self.highlight(TerminalWidgets::List.title_of(item), positions, style)
+        lines.push(TerminalWidgets.fit(title, @width))
         if @show_descriptions
           description = marker + TerminalWidgets::List.description_of(item)
           styled = chosen ? @selected_style.faint().render(description) : @description_style.render(description)
@@ -252,7 +485,7 @@ module TerminalWidgets
         lines.push(" " * @width)
       end
       footer = []
-      footer.push(TerminalWidgets.fit("  " + @pages.view(), @width)) if @pages.pages() > 1
+      footer.push(TerminalWidgets.fit("  " + @pages.view(), @width)) if @show_pagination && @pages.pages() > 1
       if @show_help
         footer.push(TerminalWidgets.fit("  " + @help.width([@width - 2, 0].max()).short_view(self.keys()), @width))
       end

@@ -81,19 +81,38 @@ inserts; left, right, home, end, backspace and delete move and delete, as do the
 `ctrl-a`, `ctrl-e`, `ctrl-b`, `ctrl-f`, `ctrl-d`, `ctrl-k`, `ctrl-u` and `ctrl-w`.
 `placeholder(text)`, `limit(n)`, `width(n)` (longer text scrolls), `echo(:password)` or
 `echo(:none)`, and `focus` / `blur` for forms. Read it with `value()`; set it with
-`set_value(text)`.
+`set_value(text)`. `alt-b`, `alt-f`, `alt-backspace` and `alt-d` move and delete by word,
+and a `"paste:..."` key (bracketed paste, terminal 0.3.0) inserts its text.
+`suggestions(words)` with `show_suggestions` shows the rest of a matching word faint after
+the cursor: tab, or right at the end, takes it, and `ctrl-n` / `ctrl-p` go through the
+others. `validate(callable)` checks each change, `error()` gives the message, and
+`validate(callable, true)` refuses changes that fail.
+
+**Cursors**: the text input, text area and list filter draw a `TerminalWidgets::Cursor`,
+reached with `caret()`. It blinks by the time you give the widget with `at(seconds)`, and
+`mode(:static)` or `mode(:hide)` stops that; `style` and `blink_speed` change the rest.
 
 **`TerminalWidgets::Viewport.new(width, height)`**: a window onto longer text, set with
 `content(text)`. Scrolls by line (up, down, `k`, `j`), page (page-up, page-down, `b`, `f`,
-space), half page (`u`, `d`) and to either end (home, end). `at_top?`, `at_bottom?` and
-`scroll_percent` say where it is.
+space), half page (`u`, `d`) and to either end (home, end). Left and right (`h`, `l`), or
+the wheel with shift, scroll wide lines sideways by `horizontal_step(n)` columns.
+`soft_wrap` wraps them instead, `gutter(callable)` draws line numbers or markers, and
+`highlight_lines(first, last, style)` marks lines. `at_top?`, `at_bottom?` and
+`scroll_percent` say where it is, and `click(y)` gives the line at a row.
 
 **`TerminalWidgets::List.new(items, width, height)`**: items to pick from, Strings or Hashes with a
 `"title"` and a `"description"`. Moves with up and down, pages with left and right, jumps
 with home and end (`g`, `G`). `/` filters: type, then enter to keep the filter or escape
 to drop it. Items containing the text come first, then those holding its letters in
-order. `selected()` is the item under the cursor. `title`, `noun`, `show_descriptions`,
-`show_help`, `extra_keys` and `styles` change how it looks.
+order, with the matching letters underlined; `filter_func(callable)` filters your own
+way, and `filter_mode(:live)` starts filtering at the first letter typed. `selected()` is
+the item under the cursor. `title`, `noun`, `show_descriptions`, `show_title`,
+`show_status_bar`, `show_pagination`, `show_help`, `extra_keys` and `styles` change how
+it looks, and `item_delegate(object)` draws items your own way. `new_status_message(text)`
+shows a message for a while and `start_spinner` turns a spinner by the title, both by the
+time given to `at(seconds)`. `infinite_scrolling` wraps round the ends,
+`filtering_enabled(false)` turns filtering off, and `key_map()` gives the bindings by name,
+to change or disable.
 
 **`TerminalWidgets::Table.new(columns, rows, height)`**: rows under a header, with a selected row.
 `columns` are `[title, width]` pairs, and cells too wide end in "…". Moves by row, page
@@ -111,12 +130,20 @@ line, long lines wrap at the width, and the view scrolls to the cursor. It takes
 input's editing keys, with up and down moving by screen line and page-up and page-down by
 a screen. `limit(n)` counts newlines too; `show_line_numbers`, `placeholder(text)`,
 `value()`, `set_value(text)` and `cursor()` (`[line, character]`) do what they say.
+`prompt(text)` or `prompt_func(callable)` draws a prompt before each line,
+`max_height(n)` and `max_width(n)` limit lines and their length, `end_of_buffer("~")`
+marks the lines past the end, and `cursor_line_style` styles the cursor's line. It takes
+the word keys and pastes as the text input does, newlines included, and `click(x, y)`
+puts the cursor where a click landed.
 
 **`TerminalWidgets::FilePicker.new(directory, width, height)`**: browses for a file.
 Directories come first, with a `/`, and files show their size. Enter or right opens a
 directory or picks a file, backspace or left goes up, and `.` shows dot files. After a
 pick, `chosen()` is the path. `allowed([".md"])` limits the files shown, and
-`directories_only` picks a directory instead.
+`directories_only` picks a directory instead. `show_permissions` adds an `ls -l` column,
+`show_size(false)` drops sizes, `auto_height(true, margin)` fills the height
+`window_size` gives it, and `click(row)` picks an entry, or opens it when it's already
+picked.
 
 **`TerminalWidgets::Stopwatch.new()`** and **`TerminalWidgets::Timer.new(seconds)`** count
 up and down. Like the spinner they never read the clock: pass the time to `start(now)`,
@@ -138,7 +165,10 @@ tea.view(45.0)   # => "2m15s"
 
 **`TerminalWidgets::Progress.new(width = 40, show_percentage = true)`**: `view(0.42)` draws the bar
 42% full. It blends from purple to pink unless given `color(full, empty)` or
-`gradient(start, finish)`; `characters(full, empty)` changes the blocks.
+`gradient(start, finish)`; `characters(full, empty)` changes the blocks. To animate it,
+`set_percent(p)` sets where it should go and `at(seconds)` moves it there on a spring
+(`spring(frequency, damping)`), and `view()` draws it on its way; `animating?` says when
+it has arrived.
 
 **`TerminalWidgets::Paginator.new(per_page = 10)`**: pages through `total_items(n)` items. Left and
 right (`h`, `l`) turn pages, `bounds(n)` gives the slice of the current page, and `view`
@@ -156,7 +186,8 @@ arrive among the keys as `"mouse:..."` names. Pass them to `update` like any key
 viewport, list, table and file picker scroll with the wheel. A click carries the screen
 position, and only your program knows where each widget is drawn, so
 `TerminalWidgets.click(key)` gives `[x, y]` and the list's and table's `click(row)` take
-the row within the widget:
+the row within the widget, as do the file picker's `click(row)` and the viewport's
+`click(y)`, and the text area's `click(x, y)`:
 
 ```ruby
 require_cut "terminal_widgets"
@@ -172,8 +203,9 @@ list.selected()     # => "two"
 ## Differences from Bubbles
 
 - There is no runtime: widgets take key names and return Strings, and your program owns
-  the loop. Time-based widgets (spinner, stopwatch, timer) take the time instead of
-  sending messages.
+  the loop. Time-based widgets (spinner, stopwatch, timer, cursors, the progress
+  animation, list status messages) take the time instead of sending messages.
+- List item delegates are any object with `height`, `spacing` and `render`.
 - Widgets are mutable objects, and setters return the widget to chain.
 - Mouse clicks go through `click(row)` with a row inside the widget, because widgets
   don't know where they are drawn.

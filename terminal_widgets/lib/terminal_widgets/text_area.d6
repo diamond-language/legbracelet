@@ -26,7 +26,14 @@ module TerminalWidgets
       @line_numbers = false
       @placeholder = ""
       @focused = true
-      @cursor_style = TerminalPaint::Style.new().reverse()
+      @cursor = TerminalWidgets::Cursor.new()
+      @prompt = ""
+      @prompt_func = nil
+      @max_height = 0
+      @max_width = 0
+      @end_of_buffer = ""
+      @cursor_line_style = nil
+      @end_style = TerminalPaint::Style.new().faint()
       @text_style = TerminalPaint::Style.new()
       @placeholder_style = TerminalPaint::Style.new().faint()
       @number_style = TerminalPaint::Style.new().faint()
@@ -79,6 +86,86 @@ module TerminalWidgets
       self
     end
 
+    ## Drawn before every screen line, such as `"┃ "`.
+    def prompt(text: String)
+      @prompt = text
+      self
+    end
+
+    ## Draws each line's prompt with `callable`, which takes the line's index (from 0) and
+    ## returns it. Lines that wrap get spaces under the prompt. Every prompt must be as wide
+    ## as the first.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_widgets"
+    ##
+    ## def numbered(line: Int) -> String = "#{line + 1}> "
+    ## TerminalWidgets::TextArea.new(8, 2).prompt_func(numbered).blur().view()   # => "1>      \n        "
+    ## ```
+    def prompt_func(callable)
+      @prompt_func = callable
+      self
+    end
+
+    ## The most lines the text may have; 0 means no limit.
+    def max_height(n: Int)
+      @max_height = n
+      self
+    end
+
+    ## The most characters a line may have; 0 means no limit.
+    def max_width(n: Int)
+      @max_width = n
+      self
+    end
+
+    ## Drawn, faint, at the start of each screen line below the end of the text, as vi
+    ## draws `~`.
+    def end_of_buffer(char: String)
+      @end_of_buffer = char
+      self
+    end
+
+    ## How the line with the cursor looks, such as with a background.
+    def cursor_line_style(style: TerminalPaint::Style)
+      @cursor_line_style = style
+      self
+    end
+
+    ## The text's cursor, to set its mode, speed and style and to give it the time.
+    def caret() -> TerminalWidgets::Cursor = @cursor
+
+    ## The time, for a blinking cursor (see `TerminalWidgets::Cursor#at`).
+    def at(seconds)
+      @cursor.at(seconds)
+      self
+    end
+
+    ## Puts the cursor where a click landed: `x` and `y` are the column and line inside the
+    ## text area, from 0 at its top left. Returns true when that's on the text.
+    def click(x: Int, y: Int) -> Bool
+      lines = self.visual_lines()
+      index = @offset + y
+      return false if y < 0 || index >= lines.length()
+      row, start, finish = lines[index]
+      across = x - self.gutter_width()
+      return false if across < 0
+      column = start
+      used = 0
+      while column < finish
+        size = @rows[row][column].display_width()
+        break if used + size > across
+        used += size
+        column += 1
+      end
+      final = index + 1 >= lines.length() || lines[index + 1][0] != row
+      column = [column, final ? finish : [finish - 1, start].max()].min()
+      @row = row
+      @column = column
+      @cursor.reset()
+      true
+    end
+
     def resize(width: Int, height: Int)
       @width = width
       @height = height
@@ -89,7 +176,7 @@ module TerminalWidgets
     def styles(text: TerminalPaint::Style, placeholder: TerminalPaint::Style, cursor: TerminalPaint::Style, numbers: TerminalPaint::Style)
       @text_style = text
       @placeholder_style = placeholder
-      @cursor_style = cursor
+      @cursor.style(cursor)
       @number_style = numbers
       self
     end
@@ -119,15 +206,35 @@ module TerminalWidgets
 
     def update(key: String) -> Bool
       return false unless @focused
-      if TerminalWidgets.printable?(key)
-        return false if self.full?()
-        @rows[@row].insert(@column, key)
-        @column += 1
+      text = TerminalWidgets.pasted(key)
+      text = key if text == nil && TerminalWidgets.printable?(key)
+      if text != nil
+        return false unless self.insert(text)
       else
         return false unless self.edit(key)
       end
+      @cursor.reset()
       self.scroll()
       true
+    end
+
+    # Types `text` at the cursor, newlines starting new lines, as far as the limits allow.
+    # False when nothing fit.
+    def insert(text: String) -> Bool
+      typed = false
+      text.gsub("\r\n", "\n").gsub("\t", "    ").chars().each() do |char|
+        if char == "\n"
+          break unless self.edit("enter")
+          typed = true
+          next
+        end
+        next if char.getbyte(0) < 32
+        break if self.full?() || (@max_width > 0 && @rows[@row].length() >= @max_width)
+        @rows[@row].insert(@column, char)
+        @column += 1
+        typed = true
+      end
+      typed
     end
 
     # The keys besides typing. Returns false for a key it doesn't use.
@@ -135,7 +242,7 @@ module TerminalWidgets
       line = @rows[@row]
       case key
       when "enter"
-        return true if self.full?()
+        return false if self.full?() || (@max_height > 0 && @rows.length() >= @max_height)
         @rows.insert(@row + 1, line.drop(@column))
         @rows[@row] = line.take(@column)
         @row += 1
@@ -184,10 +291,27 @@ module TerminalWidgets
           @rows[@row] = line + @rows[@row + 1]
           @rows.delete_at(@row + 1)
         end
+      when "alt-b", "ctrl-left"
+        if @column == 0 && @row > 0
+          @row -= 1
+          @column = @rows[@row].length()
+        else
+          @column = TerminalWidgets.word_start(line, @column)
+        end
+      when "alt-f", "ctrl-right"
+        if @column == line.length() && @row < @rows.length() - 1
+          @row += 1
+          @column = 0
+        else
+          @column = TerminalWidgets.word_end(line, @column)
+        end
+      when "alt-d"
+        stop = TerminalWidgets.word_end(line, @column)
+        @rows[@row] = line.take(@column) + line.drop(stop)
       when "ctrl-u"
         @rows[@row] = line.drop(@column)
         @column = 0
-      when "ctrl-w"
+      when "ctrl-w", "alt-backspace"
         start = @column
         start -= 1 while start > 0 && line[start - 1] == " "
         start -= 1 while start > 0 && line[start - 1] != " "
@@ -199,11 +323,15 @@ module TerminalWidgets
       true
     end
 
-    # Columns left for text after the gutter.
-    def text_width() -> Int
-      gutter = @line_numbers ? @rows.length().to_s().length() + 1 : 0
-      [@width - gutter, 1].max()
+    # Columns before the text: the line numbers and the prompt.
+    def gutter_width() -> Int
+      numbers = @line_numbers ? @rows.length().to_s().length() + 1 : 0
+      prompt = @prompt_func != nil ? TerminalPaint.width(@prompt_func.call(0)) : TerminalPaint.width(@prompt)
+      numbers + prompt
     end
+
+    # Columns left for text after the gutter.
+    def text_width() -> Int = [@width - self.gutter_width(), 1].max()
 
     # Where each wrapped piece of `line` starts, as character indexes. A piece holds as
     # many characters as fit in the text width, and a cursor at the end of a full piece
@@ -273,6 +401,7 @@ module TerminalWidgets
       digits = @rows.length().to_s().length()
       empty = @rows.length() == 1 && @rows[0].empty?()
       here = self.cursor_line(lines)
+      prompt_width = self.gutter_width() - (@line_numbers ? digits + 1 : 0)
       out = []
       (@offset...[@offset + @height, lines.length()].min()).each() do |index|
         row, start, finish = lines[index]
@@ -281,10 +410,17 @@ module TerminalWidgets
           number = start == 0 ? (row + 1).to_s() : ""
           gutter = @number_style.render(" " * (digits - number.length()) + number + " ")
         end
-        out.push(gutter + self.draw_line(index == here, row, start, finish, empty))
+        prompt = @prompt_func != nil ? @prompt_func.call(row) : @prompt
+        prompt = " " * prompt_width if start > 0
+        line = self.draw_line(index == here, row, start, finish, empty)
+        line = @cursor_line_style.render(line) if index == here && @focused && @cursor_line_style != nil
+        out.push(gutter + prompt + line)
       end
-      blank = @line_numbers ? " " * (digits + 1) : ""
-      out.push(TerminalWidgets.fit(blank, @width)) while out.length() < @height
+      blank = (@line_numbers ? " " * (digits + 1) : "") + " " * prompt_width
+      while out.length() < @height
+        filler = @end_of_buffer == "" ? "" : @end_style.render(@end_of_buffer)
+        out.push(TerminalWidgets.fit(blank + filler, @width))
+      end
       out.join("\n")
     end
 
@@ -295,7 +431,7 @@ module TerminalWidgets
         text = TerminalWidgets.fit(@placeholder, width)
         return @placeholder_style.render(text) unless @focused
         first = text.chars()[0]
-        return @cursor_style.render(first) + @placeholder_style.render(text.chars().drop(1).join(""))
+        return @cursor.view(first) + @placeholder_style.render(text.chars().drop(1).join(""))
       end
       chars = @rows[row].slice(start, finish - start) || []
       if has_cursor && @focused
@@ -303,7 +439,7 @@ module TerminalWidgets
         under = at < chars.length() ? chars[at] : " "
         before = chars.take(at).join("")
         after = at < chars.length() ? chars.drop(at + 1).join("") : ""
-        drawn = @text_style.render(before) + @cursor_style.render(under) + @text_style.render(after)
+        drawn = @text_style.render(before) + @cursor.view(under) + @text_style.render(after)
         used = TerminalPaint.width(before) + under.display_width() + TerminalPaint.width(after)
         return drawn + " " * [width - used, 0].max()
       end
