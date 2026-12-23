@@ -290,5 +290,9 @@ check("tree indenter", "r\n└── a\n·   └── b",
 check("tree offset", "r\n├── b\n└── c", TerminalPaint::Tree.new("r").child("a", "b", "c", "d").offset(1, 1).render())
 check("hidden subtree", "r\n├── a\n└── b", TerminalPaint::Tree.new("r").child("a", TerminalPaint::Tree.new("s").child("x").hide(), "b").render())
 TerminalPaint.use_profile(nil)
+
+# A profile for a while.
+check("with_profile", ["\e[1mx\e[0m", :none], [TerminalPaint.with_profile(:ansi) do TerminalPaint::Style.new().bold().render("x") end, TerminalPaint.with_profile(:none) do TerminalPaint.profile() end])
+check("detects per stream", :none, TerminalPaint.detect_profile(:stderr)) unless IO.tty?(:stderr) || ENV["CLICOLOR_FORCE"] != nil
 puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
 exit(STATS["failures"] == 0 ? 0 : 1)

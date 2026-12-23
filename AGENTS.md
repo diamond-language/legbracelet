@@ -1,7 +1,7 @@
 # Agent instructions
 
 legbracelet holds d6 cuts that port Charm's terminal libraries (Lip Gloss, Bubbles, Glamour,
-Bubble Tea). The language, the `terminal` cut they depend on, and the registry tooling live in
+Bubble Tea, Huh). The language, the `terminal` cut they depend on, and the registry tooling live in
 the d6 repository (`../d6` in the workspace).
 
 - Land changes through a branch and pull request; merge on a green CI run of the rebased head.

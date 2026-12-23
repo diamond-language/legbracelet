@@ -533,5 +533,16 @@ end
 ran = TerminalProgram::Program.new(Countdown.new(), {"input": nil, "output": TerminalProgram::Recorder.new(), "signals": false}).run()
 check("timer runs out under the runtime", true, ran.finished())
 check("ticks arrived", true, ran.frames() > 3)
+
+# Picking directories, and using a picker again.
+shelf = Dir.mktmpdir()
+Dir.mkdir(File.join(shelf, "books"))
+either = TerminalWidgets::FilePicker.new(shelf, 20, 2).pick_directories()
+either.update("enter")
+check("enter picks a directory", [File.join(shelf, "books"), nil], [either.take_chosen(), either.chosen()])
+either.update("right")
+check("right opens it", File.join(shelf, "books"), either.directory())
+Dir.delete_tree(shelf)
+
 puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
 exit(STATS["failures"] == 0 ? 0 : 1)

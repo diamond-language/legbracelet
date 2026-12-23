@@ -1,0 +1,197 @@
+module TerminalForms
+  ## Fields shown together, as a page of the form.
+  class Group
+    def initialize(fields: Array)
+      @fields = fields
+      @index = 0
+      @title = ""
+      @description = ""
+      @hide = nil
+      @theme = nil
+      @form_theme = nil
+      @width = 80
+      @show_help = true
+      @show_errors = true
+      @offset = 0
+      stops = fields.any?() do |field| !field.skip?() end
+      fields[-1].stop_here() unless stops || fields.empty?()
+    end
+
+    def fields() -> Array = @fields
+
+    def title(text: String)
+      @title = text
+      self
+    end
+
+    def description(text: String)
+      @description = text
+      self
+    end
+
+    ## Leaves the group out of the form.
+    def hide(on: Bool = true)
+      def fixed() = on
+      @hide = fixed
+      self
+    end
+
+    ## Leaves the group out while `callable`, or the block, returns true. It's asked again after
+    ## every key, so it can depend on earlier answers.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_forms"
+    ##
+    ## pet = TerminalForms::Confirm.new("pet").title("Do you have a pet?")
+    ## name = TerminalForms::Group.new([TerminalForms::Input.new("pet_name")]).hide_if() do !pet.value() end
+    ## name.hidden?()   # => true
+    ## pet.set_value(true)
+    ## name.hidden?()   # => false
+    ## ```
+    def hide_if(callable = nil, &block)
+      @hide = callable == nil ? block : callable
+      self
+    end
+
+    ## Whether the form passes over the group now. One without fields always is.
+    def hidden?() -> Bool = @fields.empty?() || (@hide != nil && @hide.call() == true)
+
+    ## Whether the keys show under the fields (yes unless changed).
+    def show_help(on: Bool = true)
+      @show_help = on
+      self
+    end
+
+    ## Whether errors show under the fields (yes unless changed).
+    def show_errors(on: Bool = true)
+      @show_errors = on
+      self
+    end
+
+    ## Draws the group and its fields with their own theme, whatever the form's.
+    def theme(theme: TerminalForms::Theme)
+      @theme = theme
+      self.inherit(theme, nil)
+      self
+    end
+
+    def inherit(theme, map)
+      @form_theme = theme if theme != nil
+      @fields.each() do |field| field.inherit(@theme || theme, map) end
+    end
+
+    def style(section: String, name: String) -> TerminalPaint::Style = self.current_theme().style(section, name)
+    def current_theme() -> TerminalForms::Theme = @theme || @form_theme || TerminalForms::Theme.charm()
+
+    def width(n: Int)
+      @width = n
+      @fields.each() do |field| field.width(n) end
+      self
+    end
+
+    ## The field with the cursor, or the one that would get it.
+    def current() -> TerminalForms::Field = @fields[@index]
+
+    ## The errors of the fields left so far.
+    def errors() -> Array
+      found = @fields.map() do |field| field.error() end
+      found.compact()
+    end
+
+    # The indexes of the fields the form stops at.
+    def stops() -> Array
+      stops = []
+      @fields.each_with_index() do |field, index| stops.push(index) unless field.skip?() end
+      stops
+    end
+
+    # Gives the cursor to the current field, or the nearest one that takes it.
+    def enter()
+      stops = self.stops()
+      unless stops.include?(@index)
+        after = stops.find() do |index| index > @index end
+        @index = after == nil ? stops[-1] : after
+      end
+      self.current().focus()
+    end
+
+    # Moves the cursor to the next or previous field that takes it. False at the end.
+    def advance(by: Int) -> Bool
+      place = self.stops().index(@index) + by
+      return false if place < 0 || place >= self.stops().length()
+      @index = self.stops()[place]
+      true
+    end
+
+    # Moves the cursor to the first field with an error. False when there's none.
+    def seek_error() -> Bool
+      found = @fields.index() do |field| field.error() != nil && !field.skip?() end
+      return false if found == nil
+      @index = found
+      true
+    end
+
+    def header() -> String
+      parts = []
+      parts.push(TerminalForms.wrapped(self.style("group", "title"), @title, @width)) if @title != ""
+      parts.push(TerminalForms.wrapped(self.style("group", "description"), @description, @width)) if @description != ""
+      parts.join("\n")
+    end
+
+    ## The fields as drawn, and the line the current one starts on.
+    def content(room: Int = 0) -> Array
+      @fields.each() do |field| field.fit(room) end
+      return [self.current().view(), 0] if self.current().zoom?()
+      start = 0
+      out = ""
+      @fields.each_with_index() do |field, index|
+        out = out + self.current_theme().separator() if index > 0
+        start = TerminalPaint.height(out) - 1 if index == @index && index > 0
+        out = out + field.view()
+      end
+      [out, start]
+    end
+
+    ## The keys, or the errors when there are some.
+    def footer(width: Int) -> String
+      errors = @show_errors ? self.errors() : []
+      if errors.empty?()
+        return "" unless @show_help
+        help = TerminalWidgets::Help.new().width(width)
+        help.styles(self.style("help", "key"), self.style("help", "description"), self.style("help", "separator"))
+        return help.short_view(self.current().key_binds())
+      end
+      drawn = errors.map() do |error|
+        TerminalPaint.wrap(self.style("focused", "error_message").render(error), width).join("\n")
+      end
+      drawn.join("\n")
+    end
+
+    ## The page: header, fields and footer, `least` lines tall or more and at most `most` (0 for
+    ## no limit). Fields that don't fit scroll to the one with the cursor.
+    def view(least: Int = 0, most: Int = 0) -> String
+      header = self.header()
+      footer = self.footer(@width)
+      around = (header == "" ? 0 : TerminalPaint.height(header) + 1) + (footer == "" ? 0 : TerminalPaint.height(footer) + 1)
+      room = most == 0 ? 0 : [most - around, 1].max()
+      text, start = self.content(room)
+      lines = TerminalPaint.lines(text)
+      if room > 0 && lines.length() > room
+        # Scroll no further than the current field needs.
+        tall = [TerminalPaint.height(self.current().view()), room].min()
+        @offset = start + tall - room if start + tall > @offset + room
+        @offset = start if start < @offset
+        @offset = [@offset, lines.length() - room].min()
+        lines = lines.slice(@offset, room)
+      else
+        @offset = 0
+      end
+      lines.push("") while lines.length() + around < least
+      parts = []
+      parts.push(header + "\n") if header != ""
+      parts.push(lines.join("\n"))
+      parts.push("\n" + footer) if footer != ""
+      self.style("group", "base").render(parts.join("\n"))
+    end
+  end
+end

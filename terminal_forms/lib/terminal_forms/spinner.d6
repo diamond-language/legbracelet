@@ -1,0 +1,119 @@
+# Runs a Spinner's action on another thread.
+def terminal_forms_work(action, args: Array)
+  begin
+    TerminalForms::WorkDoneMsg.new(action.call(*args), nil)
+  rescue problem
+    TerminalForms::WorkDoneMsg.new(nil, problem)
+  end
+end
+
+module TerminalForms
+  # An action finished with `value`, or raised `problem`.
+  class WorkDoneMsg
+    attr value
+    attr problem
+
+    def initialize(value, problem)
+      @value = value
+      @problem = problem
+    end
+  end
+
+  ## Shows a spinner while something slow runs, such as what comes after a form. The action runs
+  ## on another thread: it's copied there with its arguments, so it must not capture local
+  ## variables (a top-level def works). `run` returns what it returned, or raises what it raised.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## def bake(count: Int) = "#{count} pies"
+  ##
+  ## spinner = TerminalForms::Spinner.new("Baking...", bake, [3])
+  ## spinner.run({"input": nil, "output": TerminalProgram::Recorder.new()})   # => "3 pies"
+  ## ```
+  class Spinner
+    def initialize(title: String, action, args: Array = [])
+      @title = title
+      @action = action
+      @args = args
+      @spinner = nil
+      @kind = :dot
+      @style = TerminalPaint::Style.new().foreground("#f780e2")
+      @title_style = TerminalPaint::Style.new().foreground(TerminalPaint.adaptive("#00020a", "#fffdf5"))
+      @accessible = ENV["TERM"] == "dumb"
+      @timeout = 0
+      @result = nil
+      @state = :normal
+    end
+
+    ## One of the kinds of `TerminalWidgets::Spinner`: `:dot` unless changed.
+    def kind(kind: Symbol)
+      @kind = kind
+      self
+    end
+
+    def styles(spinner: TerminalPaint::Style, title: TerminalPaint::Style)
+      @style = spinner
+      @title_style = title
+      self
+    end
+
+    ## Prints the title once instead of drawing, which suits screen readers. It's on by itself
+    ## when `TERM` is `dumb`.
+    def accessible(on: Bool = true)
+      @accessible = on
+      self
+    end
+
+    ## Stops waiting after `seconds`: `run` returns nil then, and `state()` is `:timed_out`.
+    def timeout(seconds)
+      @timeout = seconds
+      self
+    end
+
+    ## `:normal` while it runs, then `:completed`, `:aborted` (Ctrl-C) or `:timed_out`. The
+    ## action of one that was given up still runs to its end on its thread.
+    def state() -> Symbol = @state
+
+    def init()
+      @spinner = TerminalWidgets::Spinner.new(@kind, @style)
+      cmds = [@spinner.start_command(), TerminalProgram.perform(terminal_forms_work, [@action, @args])]
+      cmds.push(TerminalProgram.tick(@timeout, "terminal_forms timeout")) if @timeout > 0
+      TerminalProgram.batch(cmds)
+    end
+
+    def update(msg)
+      if msg.is_a?(TerminalForms::WorkDoneMsg)
+        @result = msg
+        return self.finish(:completed)
+      end
+      return self.finish(:aborted) if msg.is_a?(TerminalProgram::KeyMsg) && msg.key() == "ctrl-c"
+      return self.finish(:timed_out) if msg.is_a?(TerminalProgram::TickMsg) && msg.tag() == "terminal_forms timeout"
+      @spinner.handle(msg)
+    end
+
+    def finish(state: Symbol) -> TerminalProgram::Cmd
+      @state = state
+      TerminalProgram.quit()
+    end
+
+    def view() -> String = @state == :normal ? @spinner.view() + " " + @title_style.render(@title) : ""
+
+    def run(options: Hash = {})
+      @state = :normal
+      @result = nil
+      if @accessible
+        prompter = TerminalForms::Prompter.new("", options["output"] || (IO.tty?(:stdout) || !IO.tty?(:stderr) ? STDOUT : STDERR))
+        prompter.say(@title_style.render(@title))
+        @result = terminal_forms_work(@action, @args)
+        @state = :completed
+      else
+        TerminalForms.run_program(self, options)
+        @state = :aborted if @state == :normal
+      end
+      return nil if @result == nil
+      raise @result.problem() if @result.problem() != nil
+      @result.value()
+    end
+  end
+end

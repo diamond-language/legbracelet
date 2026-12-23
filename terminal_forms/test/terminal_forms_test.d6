@@ -1,0 +1,423 @@
+# Tests for the terminal_forms cut. `bash test.sh` runs them in a project with the local cuts
+# installed. Forms run with scripted input and a Recorder for output, or get their messages
+# one by one, so nothing needs a terminal.
+
+require_cut "terminal_forms"
+
+STATS = {"checks" => 0, "failures" => 0}
+
+def check(name: String, expected, actual)
+  STATS["checks"] += 1
+  return if actual == expected
+  STATS["failures"] += 1
+  puts("FAIL #{name}")
+  puts("  expected: #{expected.inspect()}")
+  puts("  actual:   #{actual.inspect()}")
+end
+
+def quiet(input = nil) -> Hash = {"input": input, "output": TerminalProgram::Recorder.new(), "signals": false}
+
+# Sends keys to a form or field; returns it.
+def press(target, keys: Array)
+  keys.each() do |key| target.update(TerminalProgram::KeyMsg.new(key)) end
+  target
+end
+
+# The view without the spaces at line ends.
+def drawn(target) -> String
+  target.view().split("\n", -1).map() do |line| line.rstrip() end.join("\n").rstrip()
+end
+
+def page(fields: Array) -> TerminalForms::Group = TerminalForms::Group.new(fields)
+
+def started(groups: Array) -> TerminalForms::Form
+  form = TerminalForms::Form.new(groups).width(60)
+  form.init()
+  form
+end
+
+TerminalPaint.use_profile(:none)
+
+# Validators and markup.
+check("not empty", ["can't be empty", nil], [TerminalForms.not_empty().call(""), TerminalForms.not_empty().call("a")])
+check("not empty takes choices", "can't be empty", TerminalForms.not_empty().call([]))
+check("between", ["must be at least 2 long", nil, "must be at most 3 long"], ["a", "ab", "abcd"].map() do |text| TerminalForms.length_between(2, 3).call(text) end)
+check("one of", [nil, "must be one of: a, b"], ["a", "c"].map() do |text| TerminalForms.one_of(["a", "b"]).call(text) end)
+check("markup without colors", "a b c \\  *x* ", TerminalForms.markup("a *b* _c_ \\\\ `*x*`"))
+TerminalPaint.use_profile(:ansi256)
+check("bold markup", "\e[1mhi\e[0m you", TerminalForms.markup("*hi* you"))
+TerminalPaint.use_profile(:none)
+
+# Input.
+name = TerminalForms::Input.new("name").title("Name?").placeholder("Ada").width(20)
+check("blurred input", "  Name?\n  > Ada", drawn(name))
+name.focus()
+check("focused input", "┃ Name?\n┃ > Ada", drawn(name))
+press(name, ["G", "o"])
+check("typed", "Go", name.value())
+name.update(TerminalProgram::PasteMsg.new("ld\nen"))
+check("pasted on one line", "Gold en", name.value())
+name.blur()
+press(name, ["x"])
+check("blurred ignores keys", "Gold en", name.value())
+secret = TerminalForms::Input.new().echo(:password).width(20)
+secret.focus()
+press(secret, ["a", "b"])
+check("password", ["┃ > ••", "ab"], [drawn(secret), secret.value()])
+check("hidden", "┃ >", drawn(secret.echo(:none)))
+limited = TerminalForms::Input.new().limit(2)
+limited.focus()
+check("limit", "ab", press(limited, ["a", "b", "c"]).value())
+check("inline", "  Name? > Bo", drawn(TerminalForms::Input.new().title("Name?").inline().set_value("Bo").width(30)))
+check("prompt", "  $ Bo", drawn(TerminalForms::Input.new().set_value("Bo").prompt("$ ").width(30)))
+animal = TerminalForms::Input.new().suggestions(["cat", "cow"])
+animal.focus()
+press(animal, ["c", "down", "ctrl-e"])
+check("suggestion taken", "cow", animal.value())
+check("suggestions in help", true, animal.key_binds()[0].enabled?())
+
+# Text.
+notes = TerminalForms::Text.new("notes").title("Notes").lines(2).width(20)
+notes.focus()
+press(notes, ["a", "alt-enter", "b"])
+check("two lines", ["a\nb", "┃ Notes\n┃ a\n┃ b"], [notes.value(), drawn(notes)])
+notes.update(TerminalProgram::PasteMsg.new("\nc"))
+check("pasted lines", "a\nb\nc", notes.value())
+check("text height", 6, TerminalPaint.height(notes.height(6).view()))
+editor = File.join(Dir.pwd(), "editor.sh")
+File.write(editor, "text=$(cat \"$1\")\necho \"seen $text\" > \"$1\"\n")
+# Runs the editor command a field returns, as the program would, and tells the field.
+def edit(field)
+  field.focus()
+  cmd = field.update(TerminalProgram::KeyMsg.new("ctrl-e"))
+  status = Process.run(cmd.args()[0]).exit_code()
+  field.update(TerminalProgram::ExecMsg.new(status, cmd.args()[1]))
+  check("the editor's file is gone", false, File.exist?(cmd.args()[1]["directory"]))
+  field
+end
+essay = edit(TerminalForms::Text.new("essay").set_value("draft").editor(["sh", editor], "txt"))
+check("the editor's text", "seen draft", essay.value())
+File.write(editor, "exit 1\n")
+broken = edit(TerminalForms::Text.new("essay").set_value("draft").editor(["sh", editor]))
+check("a failed editor changes nothing", ["draft", "the editor sh failed"], [broken.value(), broken.error()])
+plain = TerminalForms::Text.new().external_editor(false)
+plain.focus()
+check("no editor", nil, plain.update(TerminalProgram::KeyMsg.new("ctrl-e")))
+
+# Select.
+size = TerminalForms::Select.new("size").title("Size").options(["small", "medium", "large"]).width(20)
+check("starts on the first", "small", size.value())
+size.focus()
+press(size, ["down"])
+check("select", "┃ Size\n┃   small\n┃ > medium\n┃   large", drawn(size))
+check("around the end", "small", press(size, ["down", "down"]).value())
+check("around the start", "large", press(size, ["up"]).value())
+check("to the top", "small", press(size, ["g"]).value())
+press(size, ["/", "e"])
+check("filtering", "┃ /e\n┃ > medium\n┃   large\n┃", drawn(size))
+check("k is typed in the filter", "/ek", press(size, ["k"]).view().split("\n")[0].slice(2, 3))
+check("no match keeps the answer", ["medium", true], [size.value(), drawn(size).include?("No matches.")])
+press(size, ["escape"])
+check("closing an empty filter clears it", ["medium", false], [size.value(), size.filtering?()])
+press(size, ["/", "l", "a", "escape"])
+check("filter stays", ["large", "┃ Size\n┃ /la\n┃ > large\n┃\n┃"], [size.value(), drawn(size)])
+press(size, ["escape"])
+check("filter cleared, answer kept", ["large", "┃ Size\n┃   small\n┃   medium\n┃ > large"], [size.value(), drawn(size)])
+check("preset", 3, TerminalForms::Select.new().options([1, 2, 3]).set_value(3).value())
+check("preset before options", 3, TerminalForms::Select.new().set_value(3).options([1, 2, 3]).value())
+check("selected option", "b", TerminalForms::Select.new().options([TerminalForms.option("A", "a"), TerminalForms.option("B", "b").selected()]).value())
+check("no options", nil, TerminalForms::Select.new().options([]).value())
+line = TerminalForms::Select.new().title("Size").options(["s", "m"]).inline().width(20)
+line.focus()
+press(line, ["right"])
+check("inline select", ["m", "┃ Size\n┃ ← m →"], [line.value(), drawn(line)])
+many = TerminalForms::Select.new().title("N").options((1..50).to_a()).height(4).width(20)
+many.focus()
+press(many, ["down", "down", "down"])
+check("scrolls", "┃ N\n┃   2\n┃   3\n┃ > 4", drawn(many))
+press(many, ["end"])
+check("to the end", "┃ N\n┃   48\n┃   49\n┃ > 50", drawn(many))
+press(many, ["home", "ctrl-d"])
+check("half a page", 2, many.value())
+wide = TerminalForms::Select.new().options(["one two three", "four"]).width(12)
+wide.focus()
+check("long options wrap", "┃ > one two\n┃   three\n┃   four", drawn(wide))
+check("hovered", "one two three", wide.hovered())
+
+# MultiSelect.
+tops = TerminalForms::MultiSelect.new("tops").options(["Lettuce", "Tomato", "Cheese"]).limit(2).width(30)
+tops.focus()
+press(tops, ["x", "down", " ", "down", "x"])
+check("limit of choices", ["Lettuce", "Tomato"], tops.value())
+check("multi select", "┃   ✓ Lettuce\n┃   ✓ Tomato\n┃ > • Cheese", drawn(tops))
+all = TerminalForms::MultiSelect.new().options([1, 2, 12]).set_value([2]).width(30)
+all.focus()
+check("preset choices", [2], all.value())
+check("all", [1, 2, 12], press(all, ["ctrl-a"]).value())
+check("none", [], press(all, ["ctrl-a"]).value())
+press(all, ["/", "1", "enter", "ctrl-a"])
+check("all that show", [1, 12], all.value())
+press(all, ["escape", "down"])
+check("choices outlive the filter", [1, 12], all.value())
+picky = TerminalForms::MultiSelect.new().options(["a", "b"]).validate(TerminalForms.min_length(1))
+check("a refused choice", false, picky.run(quiet("\r\x03")))
+check("a validated choice", true, TerminalForms::MultiSelect.new().options(["a"]).validate(TerminalForms.min_length(1)).run(quiet("\rx\r")))
+
+# Confirm.
+sure = TerminalForms::Confirm.new("sure").title("Really?").affirmative("Yep").negative("Nope").width(30)
+sure.focus()
+check("confirm", "┃ Really?\n┃\n┃   Yep     Nope", drawn(sure))
+check("toggle", [true, false], [press(sure, ["left"]).value(), press(sure, ["l"]).value()])
+check("help has the labels", ["Yep", "Nope"], sure.key_binds().drop(4).map() do |binding| binding.help() end)
+ok = TerminalForms::Confirm.new().title("Done.").negative("").affirmative("OK")
+check("one button", [true, true], [ok.run(quiet("n\r")), ok.value()])
+must = TerminalForms::Confirm.new().title("Terms").validate() do |yes| yes ? nil : "you must agree" end
+must.focus()
+press(must, ["n"])
+check("confirm validates", "you must agree", must.error())
+check("inline confirm", "  Really?   Yep     Nope", drawn(TerminalForms::Confirm.new().title("Really?").affirmative("Yep").negative("Nope").inline().width(40)))
+
+# Notes.
+note = TerminalForms::Note.new().title("Hello").description("a *b*").width(20)
+check("note", "  Hello\n\n  a b", drawn(note))
+check("a note alone stops", [true, true], [TerminalForms::Note.new().title("x").run(quiet(" ")), TerminalForms::Note.new().skip?()])
+form = started([page([TerminalForms::Note.new().title("Hi"), TerminalForms::Input.new("a")])])
+check("passes over a note", "a", form.focused_field().key())
+check("stops at a button", true, started([page([TerminalForms::Note.new().next_button(), TerminalForms::Input.new("a")])]).focused_field().is_a?(TerminalForms::Note))
+
+# Files.
+dir = Dir.mktmpdir()
+Dir.mkdir(File.join(dir, "docs"))
+File.write(File.join(dir, "docs", "deep.md"), "deep")
+File.write(File.join(dir, "a.md"), "a")
+File.write(File.join(dir, "b.txt"), "b")
+file = TerminalForms::FileField.new("file").title("File").directory(dir).allowed([".md"]).height(6).width(40)
+file.focus()
+check("no file yet", "┃ File\n┃ No file selected.\n┃\n┃\n┃\n┃", drawn(file))
+press(file, ["enter"])
+check("browsing", [true, "┃ File\n┃ > docs/\n┃   a.md                              1B\n┃\n┃\n┃"], [file.zoom?(), drawn(file)])
+press(file, ["enter", "enter"])
+check("picked", [File.join(dir, "docs", "deep.md"), false], [file.value(), file.picking?()])
+press(file, ["right", "escape"])
+check("escape keeps the choice", [File.join(dir, "docs", "deep.md"), false], [file.value(), file.picking?()])
+either = TerminalForms::FileField.new().directory(dir).pick(:both).picking()
+either.focus()
+check("a directory", File.join(dir, "docs"), press(either, ["enter"]).value())
+only = TerminalForms::FileField.new().directory(dir).pick(:directories).picking()
+only.focus()
+check("only directories", File.join(dir, "docs"), press(only, ["enter"]).value())
+
+# Moving through a form.
+def two_pages() -> Array
+  [page([TerminalForms::Input.new("a").validate(TerminalForms.not_empty()), TerminalForms::Input.new("b")]).title("One"),
+   page([TerminalForms::Input.new("c")]).title("Two")]
+end
+form = started(two_pages())
+press(form, ["enter"])
+check("stays on a refused answer", ["a", ["can't be empty"]], [form.focused_field().key(), form.errors()])
+check("errors take the place of help", true, form.view().include?("* can't be empty"))
+press(form, ["1", "tab"])
+check("next field", ["b", []], [form.focused_field().key(), form.errors()])
+press(form, ["2", "enter"])
+check("next group", ["c", true], [form.focused_field().key(), form.view().start_with?("Two")])
+press(form, ["3", "shift-tab"])
+check("back a group", "b", form.focused_field().key())
+press(form, ["shift-tab", "backspace"])
+check("back a field", "a", form.focused_field().key())
+form.next_field()
+form.next_field()
+check("can't leave a group with errors", "a", form.focused_field().key())
+press(form, ["9", "enter", "enter"])
+press(form, ["tab"])
+check("tab doesn't submit", :normal, form.state())
+press(form, ["enter"])
+check("completed", [:completed, {"a": "9", "b": "2", "c": "3"}, ""], [form.state(), form.values(), form.view()])
+check("answers by key", ["9", "9", nil], [form["a"], form.get("a"), form.get("zz")])
+press(form, ["x"])
+check("over", "3", form["c"])
+form = started(two_pages())
+form.on_cancel(TerminalProgram.message("cancelled"))
+cmd = form.update(TerminalProgram::KeyMsg.new("ctrl-c"))
+check("aborted", [:aborted, "cancelled"], [form.state(), cmd.args()[0]])
+check("typing ahead across fields", ["hi", "there"], [1].flat_map() do |n|
+  form = TerminalForms::Form.new([page([TerminalForms::Input.new("a")]), page([TerminalForms::Input.new("b")])])
+  form.run(quiet("hi\rthere\r"))
+  form.values().values()
+end)
+check("nothing to ask", [true, :completed], [TerminalForms::Form.new([]).run(quiet()), TerminalForms::Form.new([]).state() == :normal ? :completed : :other])
+check("empty groups are passed over", "a", started([page([]), page([TerminalForms::Input.new("a")])]).focused_field().key())
+
+# Hidden groups.
+pet = TerminalForms::Confirm.new("pet")
+form = started([page([pet]), page([TerminalForms::Input.new("pet_name")]).hide_if() do !pet.value() end])
+check("the last question while the rest hides", {"pet": false}, form.values())
+press(form, ["enter"])
+check("completes past hidden groups", :completed, form.state())
+pet = TerminalForms::Confirm.new("pet")
+form = started([page([pet]), page([TerminalForms::Input.new("pet_name")]).hide_if() do !pet.value() end])
+press(form, ["left"])
+check("enter goes on again", ["next"], form.key_binds().select() do |binding| binding.enabled?() && binding.help_key() == "enter" end.map() do |binding| binding.help() end)
+press(form, ["enter"])
+check("shown group", "pet_name", form.focused_field().key())
+check("always hidden", true, page([TerminalForms::Input.new()]).hide().hidden?())
+
+# Values that follow others.
+COUNTS = {"calls" => 0}
+country = TerminalForms::Select.new("country").options(["Canada", "Mexico"])
+region = TerminalForms::Select.new("region").title_from([country]) do |place| "Where in #{place}?" end
+region.options_from([country]) do |place|
+  COUNTS["calls"] += 1
+  place == "Canada" ? ["Ontario", "Yukon"] : ["Jalisco"]
+end
+form = started([page([country, region])])
+check("follows at the start", ["Where in Canada?", "Ontario"], [region.title_text(), region.value()])
+press(form, ["down"])
+check("follows a change", ["Where in Mexico?", "Jalisco"], [region.title_text(), region.value()])
+press(form, ["up", "down", "up"])
+check("results are kept", 2, COUNTS["calls"])
+check("ten lines tall", 10, TerminalPaint.height(region.view()))
+twice = TerminalForms::MultiSelect.new("many").options_from([country]) do |place| place == "Canada" ? ["a", "b"] : ["b", "c"] end
+twice.refresh()
+twice.set_value(["b"])
+country.set_value("Mexico")
+twice.refresh()
+check("choices still offered stay", ["b"], twice.value())
+def slow_regions(place: String) -> Array
+  sleep(0.25)
+  ["#{place} North", "#{place} South"]
+end
+country = TerminalForms::Input.new("country").set_value("X")
+region = TerminalForms::Select.new("region").options_from([country], slow_regions, true)
+screen = TerminalProgram::Recorder.new()
+form = TerminalForms::Form.new([page([country, region])])
+class LateKeys
+  def initialize(form)
+    @form = form
+  end
+  def init() = TerminalProgram.batch([@form.init(), TerminalProgram.tick(0.6, TerminalProgram.batch([]))])
+  def update(msg)
+    if msg.is_a?(TerminalProgram::TickMsg) && msg.tag() == nil
+      ["tab", "down", "enter"].each() do |key| @form.update(TerminalProgram::KeyMsg.new(key)) end
+      return TerminalProgram.quit()
+    end
+    @form.update(msg)
+  end
+  def view() = @form.view()
+end
+TerminalProgram::Program.new(LateKeys.new(form), {"input": nil, "output": screen, "signals": false}).run()
+check("worked out in the background", [:completed, "X South"], [form.state(), form["region"]])
+check("a spinner meanwhile", true, screen.text().include?("Loading..."))
+def failing(place: String) = raise ArgumentError.new("no regions")
+bad = TerminalForms::Select.new().options_from([country], failing, true)
+raised = ""
+begin
+  TerminalForms::Form.new([page([country, bad])]).run(quiet())
+rescue problem: ArgumentError
+  raised = problem.message()
+end
+check("a background error is raised", "no regions", raised)
+
+# Pages and layouts.
+form = started(two_pages())
+first = TerminalPaint.height(form.view())
+press(form, ["1", "enter", "enter"])
+check("pages are as tall as the tallest", first, TerminalPaint.height(form.view()))
+check("stack", "One\n\n┃ >\n\n  >\n\nTwo\n\n  >\n\nenter next", drawn(started(two_pages()).layout(TerminalForms.stack())))
+check("columns", "One                           Two\n\n┃ >                             >\n\n  >\n\nenter next", drawn(started(two_pages()).layout(TerminalForms.columns(2))))
+form = started(two_pages() + two_pages()).layout(TerminalForms.grid(1, 2))
+check("grid pages", 2, form.page().length())
+form = started([page((1..20).to_a().map() do |n| TerminalForms::Input.new("f#{n}").title("Field #{n}") end)])
+form.update(TerminalProgram::WindowSizeMsg.new(40, 12))
+check("fits the window", [12, true, false], [TerminalPaint.height(form.view()), form.view().include?("Field 1"), form.view().include?("Field 9")])
+press(form, ["tab"] * 8)
+check("scrolls to the cursor", [12, true], [TerminalPaint.height(form.view()), form.view().include?("┃ Field 9")])
+tall = started([page([TerminalForms::Select.new("n").title("N").options((1..99).to_a())])])
+tall.update(TerminalProgram::WindowSizeMsg.new(40, 10))
+press(tall, ["G"])
+check("a long list fits the window", [10, true], [TerminalPaint.height(tall.view()), tall.view().include?("> 99")])
+check("a fixed height", 9, TerminalPaint.height(started(two_pages()).height(9).view()))
+check("no help", false, started(two_pages()).show_help(false).view().include?("next"))
+quietly = started(two_pages()).show_errors(false)
+check("no errors", false, press(quietly, ["enter"]).view().include?("* can't"))
+
+# Themes and keys.
+["base", "charm", "dracula", "base16", "catppuccin"].each_with_index() do |theme_name, index|
+  made = [TerminalForms::Theme.base(), TerminalForms::Theme.charm(), TerminalForms::Theme.dracula(), TerminalForms::Theme.base16(), TerminalForms::Theme.catppuccin()][index]
+  check("#{theme_name} has every style", TerminalForms::Theme.base().names("focused").sort(), made.names("blurred").sort())
+end
+TerminalPaint.use_profile(:true_color)
+check("theme colors", true, started([page([TerminalForms::Input.new().title("T")])]).theme(TerminalForms::Theme.dracula()).view().include?("\e[38;2;189;147;249mT"))
+own = TerminalForms::Input.new().title("T").theme(TerminalForms::Theme.base())
+check("a field's own theme wins", false, started([page([own])]).theme(TerminalForms::Theme.dracula()).view().include?("189;147;249mT"))
+TerminalPaint.use_profile(:none)
+arrow = TerminalForms::Theme.base().with("focused", {"selector": TerminalPaint::Style.new().set_string("→ ")})
+picked = TerminalForms::Select.new().options(["a", "b"]).theme(arrow).width(10)
+picked.focus()
+check("a changed theme", "┃ → a\n┃   b", drawn(picked))
+unknown = false
+begin
+  arrow.with("focused", {"nope": TerminalPaint::Style.new()})
+rescue problem: ArgumentError
+  unknown = true
+end
+check("unknown style", true, unknown)
+keys = TerminalForms::KeyMap.new()
+keys.bind("form", "quit", TerminalWidgets::Binding.new(["escape"], "esc", "quit"))
+keys.bind("input", "next", TerminalWidgets::Binding.new(["down"], "↓", "next"))
+form = started([page([TerminalForms::Input.new("a"), TerminalForms::Input.new("b")])]).key_map(keys)
+form.refresh()
+check("own keys", ["b", :normal, :aborted], [press(form, ["down"]).focused_field().key(), press(form, ["ctrl-c"]).state(), press(form, ["escape"]).state()])
+
+# Time.
+slow = TerminalForms::Form.new([page([TerminalForms::Input.new("a")])]).timeout(0.1)
+check("times out", [false, :timed_out], [slow.run(quiet()), slow.state()])
+
+# The accessible mode.
+def aloud(groups: Array, input: String) -> Array
+  screen = TerminalProgram::Recorder.new()
+  form = TerminalForms::Form.new(groups).accessible()
+  form.run({"input": input, "output": screen})
+  [form, screen.text()]
+end
+form, text = aloud([page([TerminalForms::Input.new("name").title("Name?").validate(TerminalForms.not_empty())])], "\nAda\n")
+check("asks again", ["Ada", "Name? can't be empty\nName? \n"], [form["name"], text])
+form, text = aloud([page([TerminalForms::Select.new("size").title("Size").options(["s", "m"])])], "7\n2\n")
+check("numbered choices", ["m", "Size\n1. s\n2. m\nEnter a number from 1 to 2: Enter a number from 1 to 2.\nEnter a number from 1 to 2: \n"], [form["size"], text])
+form, text = aloud([page([TerminalForms::MultiSelect.new("tops").options(["a", "b", "c"]).limit(1)])], "2\n3\n0\n")
+check("several choices", [["b"], true], [form["tops"], text.include?("You can't select more than 1.")])
+form, text = aloud([page([TerminalForms::Confirm.new("sure").title("Sure?").set_value(true)])], "\n")
+check("yes by default", [true, "Sure? [Y/n] \n"], [form["sure"], text])
+form, text = aloud([page([TerminalForms::Input.new("a").set_value("kept"), TerminalForms::Input.new("b")])], "\n")
+check("the input ends", [:aborted, "kept"], [form.state(), form["a"]])
+form, text = aloud([page([TerminalForms::FileField.new("file").allowed([".md"])])], "nope\n#{dir}\n#{dir}/b.txt\n#{dir}/a.md\n")
+check("a file by name", ["#{dir}/a.md", true, true, true], [form["file"]] + ["no such file", "that's a directory", "must end in .md"].map() do |reason| text.include?(reason) end)
+hidden_page = page([TerminalForms::Input.new("b")]).hide()
+form, text = aloud([page([TerminalForms::Note.new().title("Hi").description("*there*")]), hidden_page], "")
+check("notes are read, hidden groups aren't", [:completed, "Hi\nthere\n\n"], [form.state(), text])
+country = TerminalForms::Input.new("country")
+region = TerminalForms::Select.new("region").options_from([country], slow_regions, true)
+form, text = aloud([page([country, region])], "Oz\n2\n")
+check("dynamic choices aloud", "Oz South", form["region"])
+Dir.delete_tree(dir)
+
+# The spinner.
+def add(a: Int, b: Int) -> Int
+  sleep(0.05)
+  a + b
+end
+check("spinner result", 3, TerminalForms::Spinner.new("Adding", add, [1, 2]).run(quiet()))
+raised = ""
+begin
+  TerminalForms::Spinner.new("Failing", failing, ["x"]).run(quiet())
+rescue problem: ArgumentError
+  raised = problem.message()
+end
+check("spinner raises", "no regions", raised)
+stopped = TerminalForms::Spinner.new("Adding", add, [1, 2])
+check("given up", [nil, :aborted], [stopped.run(quiet("\x03")), stopped.state()])
+late = TerminalForms::Spinner.new("Adding", add, [1, 2]).timeout(0.01)
+check("spinner timeout", [nil, :timed_out], [late.run(quiet()), late.state()])
+check("spinner aloud", 3, TerminalForms::Spinner.new("Adding", add, [1, 2]).accessible().run(quiet()))
+
+puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
+exit(STATS["failures"] == 0 ? 0 : 1)

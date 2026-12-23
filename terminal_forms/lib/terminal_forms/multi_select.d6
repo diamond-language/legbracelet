@@ -1,0 +1,122 @@
+module TerminalForms
+  ## Any number of choices from a list. The answer is an Array of their values, in the list's
+  ## order. `x` or space chooses the one under the cursor and `ctrl-a` all or none.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## toppings = TerminalForms::MultiSelect.new("toppings").title("Toppings").options(["Lettuce", "Tomato", "Cheese"]).limit(2)
+  ## toppings.run({"input": "xjxjx\r", "output": TerminalProgram::Recorder.new()})   # => true
+  ## toppings.value()   # => ["Lettuce", "Tomato"]
+  ## ```
+  class MultiSelect < TerminalForms::Choices
+    def initialize(key: String = "")
+      super(key)
+      @limit = 0
+      @wanted = nil
+    end
+
+    def key_set() -> String = "multi_select"
+
+    def value() -> Array
+      chosen = @options.select() do |option| option.selected?() end
+      chosen.map() do |option| option.value() end
+    end
+
+    ## Chooses the options with these values and no others.
+    def set_value(values: Array)
+      @wanted = values
+      @options.each() do |option| option.selected(values.include?(option.value())) end
+      self
+    end
+
+    ## The most choices it takes; 0 means no limit.
+    def limit(n: Int)
+      @limit = n
+      self
+    end
+
+    def changed(name: String)
+      # What was chosen stays chosen if the new options have it.
+      if name == "options" && !@options.empty?()
+        chosen = self.value()
+        @wanted = chosen unless chosen.empty?()
+      end
+      super(name)
+    end
+
+    def options_changed()
+      @cursor = 0
+      wanted = @wanted
+      return nil if wanted == nil
+      @options.each() do |option| option.selected(option.selected?() || wanted.include?(option.value())) end
+    end
+
+    def toggle(option: TerminalForms::Option)
+      return nil if !option.selected?() && @limit > 0 && self.value().length() >= @limit
+      option.selected(!option.selected?())
+    end
+
+    def all_shown_selected?() -> Bool = !@shown.empty?() && @shown.all?() do |option| option.selected?() end
+
+    def press(key: String)
+      @error = nil
+      if !@filtering && @keys["toggle"].match?(key)
+        self.toggle(@shown[@cursor]) unless @shown.empty?()
+      elsif @limit == 0 && (@keys["select_all"].match?(key) || @keys["select_none"].match?(key))
+        on = !self.all_shown_selected?()
+        @shown.each() do |option| option.selected(on) end
+      elsif !self.list_key(key) && !self.loading?()
+        self.navigate(key)
+        self.filtering(false) if @move != nil
+      end
+      nil
+    end
+
+    def key_binds() -> Array
+      every = self.all_shown_selected?()
+      @keys["select_all"].enable(@limit == 0 && !every)
+      @keys["select_none"].enable(@limit == 0 && every)
+      [@keys["toggle"], @keys["up"], @keys["down"]] + self.filter_binds() +
+        [@keys["previous"], @keys["submit"], @keys["next"], @keys["select_all"], @keys["select_none"]]
+    end
+
+    def label_width(width: Int) -> Int
+      prefixes = ["selected_prefix", "unselected_prefix"].map() do |name| TerminalPaint.width(self.style(name).to_s()) end
+      width - TerminalPaint.width(self.style("multi_selector").to_s()) - prefixes.max()
+    end
+
+    def draw_option(option: TerminalForms::Option, index: Int, width: Int) -> String
+      selector = self.style("multi_selector").to_s()
+      selector = " " * TerminalPaint.width(selector) unless index == @cursor
+      kind = option.selected?() ? "selected" : "unselected"
+      label = TerminalForms.wrapped(self.style(kind + "_option"), option.label(), width)
+      TerminalPaint.join_horizontal(:top, selector, self.style(kind + "_prefix").to_s(), label)
+    end
+
+    def ask(prompter: TerminalForms::Prompter) -> Bool
+      return true if @options.empty?()
+      prompter.say(self.prompt_title("Select:"))
+      prompter.say("Select up to #{@limit}.") if @limit > 0
+      loop do
+        @options.each_with_index() do |option, index|
+          line = "#{index + 1}. #{option.selected?() ? "✓" : " "} #{option.label()}"
+          prompter.say(option.selected?() ? self.style("selected_option").render(line) : line)
+        end
+        prompter.say("0.   Confirm")
+        number = prompter.ask_number("Enter a number from 0 to #{@options.length()}: ", 0, @options.length(), 0)
+        return false if number == nil
+        if number == 0
+          return true if self.valid?()
+          prompter.say(@error)
+          next
+        end
+        option = @options[number - 1]
+        before = option.selected?()
+        self.toggle(option)
+        prompter.say("You can't select more than #{@limit}.") if option.selected?() == before
+        prompter.say()
+      end
+    end
+  end
+end

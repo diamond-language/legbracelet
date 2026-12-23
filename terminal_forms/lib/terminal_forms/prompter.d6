@@ -1,0 +1,107 @@
+module TerminalForms
+  ## Asks questions a line at a time, for the accessible mode. `input` is anything with `gets()`
+  ## (such as STDIN), or a String to read as if typed; `output` anything with `write` and
+  ## `flush`. Every question returns nil when the input ends.
+  class Prompter
+    def initialize(input, output)
+      @lines = nil
+      if input.is_a?(String)
+        @lines = input.gsub("\r\n", "\n").gsub("\r", "\n").split("\n", -1)
+        # What follows the last line ending is a line only if something's there.
+        @lines.pop() if @lines[-1] == ""
+      end
+      @input = input
+      @output = output
+    end
+
+    def write(text: String)
+      @output.write(text)
+      @output.flush()
+    end
+
+    def say(text: String = "") = self.write(text + "\n")
+
+    def read_line() -> String | Nil
+      return @input.gets() if @lines == nil
+      @lines.empty?() ? nil : @lines.shift()
+    end
+
+    ## Asks for a line until `check` (a validator) accepts it. An empty line means `default`.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_forms"
+    ##
+    ## screen = TerminalProgram::Recorder.new()
+    ## prompter = TerminalForms::Prompter.new("\nAda\n", screen)
+    ## prompter.ask("Name: ", "", TerminalForms.not_empty())   # => "Ada"
+    ## screen.text()   # => "Name: can't be empty\nName: "
+    ## ```
+    def ask(prompt: String, default: String, check) -> String | Nil
+      loop do
+        self.write(prompt)
+        line = self.read_line()
+        if line == nil
+          self.say()
+          return nil
+        end
+        answer = line.strip()
+        answer = default if answer == ""
+        problem = check.call(answer)
+        return answer if problem == nil
+        self.say(problem)
+      end
+    end
+
+    ## Asks for a whole number from `low` to `high`. An empty line means `default`, or asks
+    ## again when that's nil.
+    def ask_number(prompt: String, low: Int, high: Int, default: Int | Nil = nil) -> Int | Nil
+      def in_range(text: String)
+        number = text.match?(Regexp.new("^[0-9]{1,9}$")) ? text.to_i() : low - 1
+        number >= low && number <= high ? nil : "Enter a number from #{low} to #{high}."
+      end
+      answer = self.ask(prompt, default == nil ? "" : default.to_s(), in_range)
+      answer == nil ? nil : answer.to_i()
+    end
+
+    ## Asks a yes or no question. An empty line means `default`.
+    def ask_yes_no(prompt: String, default: Bool) -> Bool | Nil
+      def yes_or_no(text: String) = ["y", "yes", "n", "no"].include?(text.downcase()) ? nil : "Answer yes or no."
+      answer = self.ask(prompt, default ? "y" : "n", yes_or_no)
+      answer == nil ? nil : answer.downcase().start_with?("y")
+    end
+
+    ## Asks for a line that doesn't show while it's typed, when the input is a terminal.
+    def ask_secret(prompt: String, default: String, check) -> String | Nil
+      return self.ask(prompt, default, check) unless @input == STDIN && IO.tty?(:stdin)
+      loop do
+        self.write(prompt)
+        answer = self.read_hidden()
+        self.say()
+        return nil if answer == nil
+        answer = default if answer == ""
+        problem = check.call(answer)
+        return answer if problem == nil
+        self.say(problem)
+      end
+    end
+
+    # A line from the terminal in raw mode, so nothing shows; nil for Ctrl-C and Ctrl-D.
+    def read_hidden() -> String | Nil
+      keys = Terminal::Keys.new()
+      typed = []
+      STDIN.raw() do
+        loop do
+          bytes = STDIN.readpartial(64)
+          return nil if bytes == nil
+          keys.feed(bytes).each() do |key|
+            return typed.join("") if key == "enter"
+            return nil if key == "ctrl-c" || key == "ctrl-d"
+            typed.pop() if key == "backspace" && !typed.empty?()
+            typed = [] if key == "ctrl-u"
+            typed.push(key) if TerminalWidgets.printable?(key)
+          end
+        end
+      end
+    end
+  end
+end

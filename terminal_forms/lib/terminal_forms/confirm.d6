@@ -1,0 +1,114 @@
+module TerminalForms
+  ## A yes or no question, as two buttons. `y` and `n` answer at once.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## deploy = TerminalForms::Confirm.new("deploy").title("Deploy now?").affirmative("Yes!").negative("Wait.")
+  ## deploy.run({"input": "\e[D\r", "output": TerminalProgram::Recorder.new()})   # => true
+  ## deploy.value()   # => true
+  ## ```
+  class Confirm < TerminalForms::Field
+    def initialize(key: String = "")
+      super(key)
+      @value = false
+      @affirmative = "Yes"
+      @negative = "No"
+      @inline = false
+      @align = :center
+    end
+
+    def key_set() -> String = "confirm"
+    def value() -> Bool = @value
+
+    ## Which button starts out chosen: no unless changed.
+    def set_value(yes: Bool)
+      @value = yes
+      self
+    end
+
+    ## The text of the button for yes.
+    def affirmative(text: String)
+      @affirmative = text
+      self
+    end
+
+    ## The text of the button for no. With `""` there's only the one for yes, as for a notice.
+    def negative(text: String)
+      @negative = text
+      @value = true if text == ""
+      self
+    end
+
+    ## Draws the question and the buttons on one line.
+    def inline(on: Bool = true)
+      @inline = on
+      self
+    end
+
+    ## Where the buttons go under a wider question: `:left`, `:center` or `:right`.
+    def align_buttons(position)
+      @align = position
+      self
+    end
+
+    def press(key: String)
+      @error = nil
+      if @negative != "" && @keys["toggle"].match?(key)
+        @value = !@value
+      elsif @keys["accept"].match?(key)
+        self.answer(true)
+      elsif @negative != "" && @keys["reject"].match?(key)
+        self.answer(false)
+      else
+        self.navigate(key)
+      end
+      nil
+    end
+
+    def answer(yes: Bool)
+      @value = yes
+      self.go(:next) if self.valid?()
+    end
+
+    def key_binds() -> Array
+      accept = TerminalWidgets::Binding.new(@keys["accept"].keys(), @keys["accept"].help_key(), @affirmative)
+      reject = TerminalWidgets::Binding.new(@keys["reject"].keys(), @keys["reject"].help_key(), @negative)
+      two = @negative != ""
+      @keys["toggle"].enable(two)
+      [@keys["toggle"], @keys["previous"], @keys["submit"], @keys["next"], accept, reject.enable(two)]
+    end
+
+    def buttons() -> String
+      yes = self.style(@value ? "focused_button" : "blurred_button").render(@affirmative)
+      return yes if @negative == ""
+      TerminalPaint.join_horizontal(:top, yes, self.style(@value ? "blurred_button" : "focused_button").render(@negative))
+    end
+
+    def body(width: Int) -> String
+      buttons = self.buttons()
+      heading = self.heading()
+      return buttons if heading == ""
+      wide = [TerminalPaint.width(heading), TerminalPaint.width(buttons)].max()
+      "\n" + TerminalPaint.place_horizontal([wide, width].min(), @align, buttons)
+    end
+
+    def view() -> String
+      return super() unless @inline
+      frame = self.frame()
+      heading = self.heading().gsub("\n", " ")
+      line = heading == "" ? self.buttons() : TerminalPaint.join_horizontal(:top, heading + " ", self.buttons())
+      frame.width([@width - frame.get_horizontal_border_size() - frame.get_horizontal_margins(), 1].max()).render(line)
+    end
+
+    def ask(prompter: TerminalForms::Prompter) -> Bool
+      loop do
+        answer = prompter.ask_yes_no(self.prompt_title("Choose") + (@value ? " [Y/n] " : " [y/N] "), @value)
+        return false if answer == nil
+        @value = answer
+        return true if self.valid?()
+        prompter.say(@error)
+      end
+    end
+  end
+end

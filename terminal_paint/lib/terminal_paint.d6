@@ -251,18 +251,39 @@ module TerminalPaint
     @@profile = profile
   end
 
-  def self.detect_profile() -> Symbol
+  ## The profile for text written to `stream`, `:stdout` or `:stderr`, from the environment and
+  ## whether that's a terminal, whatever `use_profile` set.
+  def self.detect_profile(stream: Symbol = :stdout) -> Symbol
     no_color = ENV["NO_COLOR"]
     return :none if no_color != nil && no_color != ""
     term = ENV["TERM"] || ""
     return :none if term == "dumb"
     forced = ENV["CLICOLOR_FORCE"]
     forced = forced != nil && forced != "" && forced != "0"
-    return :none unless forced || IO.tty?(:stdout)
+    return :none unless forced || IO.tty?(stream)
     colorterm = (ENV["COLORTERM"] || "").downcase()
     return :true_color if colorterm == "truecolor" || colorterm == "24bit"
     return :ansi256 if term.include?("256color")
     :ansi
+  end
+
+  ## Runs the block with `profile` in use, then goes back to the one before. Returns the block's
+  ## value.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_paint"
+  ##
+  ## bold = TerminalPaint::Style.new().bold()
+  ## TerminalPaint.with_profile(:none) do bold.render("hi") end   # => "hi"
+  ## ```
+  def self.with_profile(profile, &block)
+    before = @@profile
+    TerminalPaint.use_profile(profile)
+    begin
+      yield()
+    ensure
+      @@profile = before
+    end
   end
 
   ## Whether the terminal's background is dark, from `COLORFGBG` (set by some terminals).

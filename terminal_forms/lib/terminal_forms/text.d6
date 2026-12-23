@@ -1,0 +1,163 @@
+module TerminalForms
+  ## Text of several lines. Enter goes on to the next field, as everywhere in a form;
+  ## `alt-enter` starts a new line. `ctrl-e` opens the text in `$VISUAL`, `$EDITOR` or nano.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## story = TerminalForms::Text.new("story").title("Tell me a story.").lines(3)
+  ## story.run({"input": "Once\e\rupon a time\r", "output": TerminalProgram::Recorder.new()})   # => true
+  ## story.value()   # => "Once\nupon a time"
+  ## ```
+  class Text < TerminalForms::Field
+    def initialize(key: String = "")
+      super(key)
+      @area = TerminalWidgets::TextArea.new(76, 5)
+      @area.blur()
+      @lines = 5
+      @limit = 0
+      @editable = true
+      @editor = nil
+      @extension = "md"
+      @dynamics["placeholder"] = TerminalForms::Dynamic.new("")
+    end
+
+    def key_set() -> String = "text"
+    def value() -> String = @area.value()
+
+    def set_value(text: String)
+      @area.set_value(text)
+      self
+    end
+
+    ## The lines of text it shows: 5 unless changed. Longer text scrolls.
+    def lines(n: Int)
+      @lines = n
+      self
+    end
+
+    ## The most characters it takes, newlines among them; 0 means no limit.
+    def limit(n: Int)
+      @limit = n
+      @area.limit(n)
+      self
+    end
+
+    def show_line_numbers(on: Bool = true)
+      @area.show_line_numbers(on)
+      self
+    end
+
+    ## Shown faintly while the field is empty.
+    def placeholder(text: String)
+      @dynamics["placeholder"].set(text)
+      self.changed("placeholder")
+      self
+    end
+
+    ## Works the placeholder out from other fields; see `title_from`.
+    def placeholder_from(fields: Array, callable = nil, background: Bool = false, &block)
+      @dynamics["placeholder"].follow(fields, callable == nil ? block : callable, background)
+      self
+    end
+
+    ## The editor to open, as a command and its arguments, and the extension of the file it
+    ## gets (`"md"`), which tells it how to highlight.
+    def editor(argv: Array, extension: String = "md")
+      @editor = argv
+      @extension = extension
+      self
+    end
+
+    ## Whether an editor may be opened (yes unless changed).
+    def external_editor(on: Bool = true)
+      @editable = on
+      self
+    end
+
+    def changed(name: String)
+      @area.placeholder(@dynamics["placeholder"].value()) if name == "placeholder"
+    end
+
+    def caret() -> TerminalWidgets::Cursor = @area.caret()
+
+    def focus()
+      @focused = true
+      @area.focus()
+      nil
+    end
+
+    def blur()
+      @area.blur()
+      super()
+    end
+
+    def press(key: String)
+      @error = nil
+      return self.open_editor() if @editable && @keys["editor"].match?(key)
+      if @keys["new_line"].match?(key)
+        @area.update("enter")
+      elsif @keys["previous"].match?(key) || @keys["next"].match?(key) || @keys["submit"].match?(key)
+        self.navigate(key)
+      elsif key != "enter"
+        @area.update(key)
+      end
+      nil
+    end
+
+    def editor_command() -> Array
+      return @editor if @editor != nil
+      named = [ENV["VISUAL"], ENV["EDITOR"]].find() do |name| name != nil && name.strip() != "" end
+      named == nil ? ["nano"] : named.strip().split(" ")
+    end
+
+    # Hands the text to the editor in a file only its owner can read.
+    def open_editor() -> TerminalProgram::Cmd
+      directory = Dir.mktmpdir()
+      path = File.join(directory, "text." + @extension)
+      File.write(path, self.value())
+      TerminalProgram.exec(self.editor_command() + [path], {"terminal_forms" => @id, "directory" => directory, "path" => path})
+    end
+
+    # The editor closed: take what it saved. One that failed changes nothing.
+    def hear(msg)
+      return nil unless msg.is_a?(TerminalProgram::ExecMsg)
+      tag = msg.tag()
+      return nil unless tag.is_a?(Hash) && tag["terminal_forms"] == @id
+      if msg.status() == 0
+        text = File.read(tag["path"])
+        self.set_value(text.end_with?("\n") ? text.slice(0, text.length() - 1) : text)
+      else
+        @error = "the editor #{self.editor_command()[0]} failed"
+      end
+      Dir.delete_tree(tag["directory"])
+      nil
+    end
+
+    def key_binds() -> Array
+      @keys["editor"].enable(@editable)
+      [@keys["new_line"], @keys["editor"], @keys["previous"], @keys["submit"], @keys["next"]]
+    end
+
+    def body(width: Int) -> String
+      room = self.body_height()
+      lines = @height > 0 ? room : (room > 0 ? [@lines, room].min() : @lines)
+      @area.resize(width, [lines, 1].max())
+      @area.styles(self.style("text"), self.style("placeholder"), self.style("cursor"), self.style("placeholder"))
+      @area.view()
+    end
+
+    def ask(prompter: TerminalForms::Prompter) -> Bool
+      limit = @limit
+      validator = @validator
+      def check(text: String)
+        return "must be at most #{limit} long" if limit > 0 && text.length() > limit
+        validator == nil ? nil : validator.call(text)
+      end
+      answer = prompter.ask(self.prompt_title("Input:") + " ", self.value(), check)
+      return false if answer == nil
+      self.set_value(answer)
+      true
+    end
+  end
+end
