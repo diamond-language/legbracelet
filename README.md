@@ -14,6 +14,7 @@ package) published to the [registry](https://cuts.rolld6.codes):
 | [terminal_motion](terminal_motion) | [Harmonica](https://github.com/charmbracelet/harmonica) | Springs and projectiles for animations |
 | [terminal_log](terminal_log) | [Log](https://github.com/charmbracelet/log) | Leveled, colorful logs with fields, prefixes and styles, or JSON and logfmt |
 | [terminal_cli](terminal_cli) | [Fang](https://github.com/charmbracelet/fang) | Command-line programs: commands, flags, styled help and errors, completions and man pages |
+| [terminal_ssh](terminal_ssh) | [Wish](https://github.com/charmbracelet/wish) | Terminal programs over SSH: sessions, keys, middleware, Git and scp |
 
 They build on the [terminal](https://github.com/diamond-language/d6/tree/main/packages/terminal)
 cut from the d6 repository, which reads keys and the mouse and redraws the screen. Install

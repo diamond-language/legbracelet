@@ -190,6 +190,8 @@ module TerminalLog
       head["msg"] = text if text != ""
       line = self.line(head, @fields.merge(fields))
       @output.write(line + "\n")
+      # A line kept back in a file's buffer would be lost with a program that crashes.
+      @output.flush() if @output.respond_to?("flush")
       nil
     end
 

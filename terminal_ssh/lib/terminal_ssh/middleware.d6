@@ -1,0 +1,90 @@
+module TerminalSsh
+  ## A handler that runs a terminal program for each session: the block gets the session and
+  ## returns the model, or `[model, options]` with options for `TerminalProgram::Program`. A client
+  ## without a terminal is told it needs one. The model's program can't be suspended, since there's
+  ## no shell to go back to.
+  ##
+  ## <!-- doc-check: skip -->
+  ## ```ruby
+  ## server.handle(TerminalSsh.program() do |session| Chat.new(session.key()) end)
+  ## ```
+  def self.program(&block)
+    def filtered(filter, model, msg)
+      return TerminalProgram::ResumeMsg.new() if msg.is_a?(TerminalProgram::SuspendMsg)
+      filter == nil ? msg : filter.call(model, msg)
+    end
+    def handler(session)
+      return session.refuse("This needs a terminal: connect without a command, or with ssh -t.") if !session.terminal?()
+      made = block.call(session)
+      model, options = made.is_a?(Array) ? made : [made, {}]
+      filter = options["filter"]
+      def no_suspend(model, msg) = filtered(filter, model, msg)
+      TerminalProgram::Program.new(model, options.merge({"filter": no_suspend})).run()
+      nil
+    end
+    handler
+  end
+
+  ## Logs each session with the server's logger, as it begins and as it ends.
+  def self.logging(level = :info)
+    def middleware(session, go_on)
+      fields = {"address": session.address(), "user": session.user()}
+      fields["key"] = session.key().fingerprint() if session.key() != nil
+      fields["command"] = session.command().join(" ") if !session.command().empty?()
+      fields["term"] = session.term() if session.terminal?()
+      session.log(level, "connect", fields)
+      begin
+        go_on.call()
+      ensure
+        session.log(level, "disconnect", {"address": session.address(), "seconds": session.elapsed().round(1)})
+      end
+    end
+    middleware
+  end
+
+  ## Refuses clients without a terminal.
+  def self.terminal_only()
+    def middleware(session, go_on)
+      return session.refuse("This needs a terminal: connect without a command, or with ssh -t.") if !session.terminal?()
+      go_on.call()
+    end
+    middleware
+  end
+
+  ## Refuses commands but these. No command at all is allowed.
+  def self.commands(*names)
+    def middleware(session, go_on)
+      asked = session.command_name()
+      return session.refuse("Command is not allowed: #{TerminalLog.escape(asked)}") if asked != nil && !names.include?(asked)
+      go_on.call()
+    end
+    middleware
+  end
+
+  ## Lets each address begin `per_minute` sessions a minute, and up to `burst` at once.
+  def self.rate_limit(per_minute, burst: Int = 5)
+    def middleware(session, go_on)
+      return session.refuse("Too many connections. Please try again later.") if !session.within_limit?(session.address(), per_minute, burst)
+      go_on.call()
+    end
+    middleware
+  end
+
+  ## Says how long the session took, once it's over: `text` with `%s` for the time.
+  def self.elapsed(text: String = "Elapsed time: %s")
+    def middleware(session, go_on)
+      go_on.call()
+      session.say(text.sub("%s", "#{session.elapsed().round(1)}s"))
+    end
+    middleware
+  end
+
+  ## Says `text` once the session is over.
+  def self.comment(text: String)
+    def middleware(session, go_on)
+      go_on.call()
+      session.say(text)
+    end
+    middleware
+  end
+end

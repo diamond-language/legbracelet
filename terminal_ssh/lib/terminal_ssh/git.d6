@@ -1,0 +1,85 @@
+module TerminalSsh
+  ## Middleware that serves the Git repositories in `directory`: `git clone`, `fetch` and `push`
+  ## work with `ssh://you@host:23234/name`. It needs `git`. Other commands go on to the handler.
+  ##
+  ## `access` gets a repository's name (`name`, or `owner/name`) and the session, and says what the
+  ## client may do: `:none`, `:read` or `:write`. Pushing to a repository that isn't there makes
+  ## it.
+  ##
+  ## `options`: `pushed` and `fetched`, called with the name and the session afterwards.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_ssh"
+  ##
+  ## OWNERS = ["SHA256:/tUIlsEwp0EGyYt6uoI8X/u9aLtWOi8sDaYJRkIozG0"]
+  ## def access(name: String, session) = OWNERS.include?(session.key().fingerprint()) ? :write : :read
+  ## server = TerminalSsh::Server.new({"keys": :any})
+  ## server.use(TerminalSsh.git("repositories", access))
+  ## ```
+  def self.git(directory: String, access, options: Hash = {})
+    def middleware(session, go_on)
+      words = session.command()
+      # `git upload-pack x` means the same as `git-upload-pack x`.
+      words = ["git-" + words[1]] + words.drop(2) if words.length() > 1 && words[0] == "git"
+      return go_on.call() unless words.length() == 2 && ["git-upload-pack", "git-upload-archive", "git-receive-pack"].include?(words[0])
+      TerminalSsh.serve_git(session, directory, words[0], words[1], access, options)
+    end
+    middleware
+  end
+
+  ## The name of the repository a client asked for, without slashes around it; nil when it isn't
+  ## one: a name is one or two parts of letters, digits, `.`, `_` and `-`, starting with a
+  ## letter, a digit or `_`.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_ssh"
+  ##
+  ## TerminalSsh.repository_name("/ada/notes.git")   # => "ada/notes.git"
+  ## TerminalSsh.repository_name("../../etc")        # => nil
+  ## ```
+  def self.repository_name(path: String)
+    name = path.gsub(Regexp.new("^/+|/+$"), "")
+    part = "[A-Za-z0-9_][A-Za-z0-9._-]*"
+    return nil unless name.match?(Regexp.new("^#{part}(/#{part})?$")) && !name.include?("\n")
+    name
+  end
+
+  # A message in Git's own framing, which its client shows.
+  def self.git_error(session, text: String)
+    line = "ERR #{text}"
+    STDOUT.write("%04x" % [line.bytesize() + 4] + line)
+    STDOUT.flush()
+    session.exit_with(1)
+  end
+
+  def self.serve_git(session, directory: String, service: String, path: String, access, options: Hash)
+    name = TerminalSsh.repository_name(path)
+    return TerminalSsh.git_error(session, "invalid repository name") if name == nil
+    allowed = access.call(name, session)
+    writes = service == "git-receive-pack"
+    if !(allowed == :write || (allowed == :read && !writes))
+      return TerminalSsh.git_error(session, "you are not authorized to do this")
+    end
+    full = File.join(File.expand_path(directory), name)
+    if !File.exist?(full)
+      return TerminalSsh.git_error(session, "no repository #{name}") if !writes
+      Dir.mkdir_p(File.dirname(full), 0o700)
+      made = Process.run(["git", "init", "-q", "--bare", full])
+      raise IOError.new("git init: #{made.stderr().strip()}") unless made.success?()
+    end
+    status = session.pass_to(["git", service.sub("git-", ""), full])
+    return session.exit_with(status) if status != 0
+    TerminalSsh.point_head(full) if writes
+    done = options[writes ? "pushed" : "fetched"]
+    done.call(name, session) if done != nil
+    nil
+  end
+
+  # A new repository's default branch is the first one pushed, whatever it's called.
+  def self.point_head(path: String)
+    return nil if Process.run(["git", "-C", path, "rev-parse", "-q", "--verify", "HEAD"]).success?()
+    found = Process.run(["git", "-C", path, "for-each-ref", "--count=1", "--format=%(refname)", "refs/heads"]).stdout().strip()
+    Process.run(["git", "-C", path, "symbolic-ref", "HEAD", found]) if found != ""
+    nil
+  end
+end

@@ -116,6 +116,12 @@ TerminalLog.use(log.with({}).caller())
 def shared() = TerminalLog.info("shared", {"a": 1})
 check("shared", true, said(sink, shared()).match?(Regexp.new("^INFO  <shared:[0-9]+> shared a=1$")))
 
+# A file has each line at once.
+file = File.open("now.log", "w")
+TerminalLog::Logger.new(file).info("written")
+check("flushed", "INFO  written\n", File.read("now.log"))
+file.close()
+
 # Fatal ends the program.
 script = "require_cut \"terminal_log\"\nTerminalLog.fatal(\"over\")\nputs(\"never\")\n"
 File.write("fatal.d6", script)

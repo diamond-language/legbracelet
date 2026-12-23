@@ -1,0 +1,1 @@
+{"name": "terminal_ssh", "version": "0.1.0", "summary": "Terminal programs over SSH: sessions, keys, middleware, Git repositories and scp", "license": "MIT", "d6": ">=2.5.0", "maintainers": [{"name": "Chad 'Matrix9180' Ingram", "contact": "https://github.com/diamond-language/legbracelet"}], "dependencies": {"terminal_log": "^0.1.1", "terminal_program": "^0.3.3"}}
