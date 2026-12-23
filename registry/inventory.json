@@ -22,14 +22,14 @@
     },
     {
       "archive": "terminal_program.tar",
-      "code_sha256": "797b35fdb0dd2345188ed3f998fc3e67f428847170632128297c8c70940ae27d",
+      "code_sha256": "f53701392cc59891da03e0b28f8bc9dd2ce20ac68d68c9393f1c27ea999d2f1d",
       "dependencies": {
         "terminal": "^0.3.0",
         "terminal_paint": "^0.2.0"
       },
       "name": "terminal_program",
-      "sha256": "8600263131ccc722333fe81e74e65f74f012f12225a8f02900ba65ac3d8e9320",
-      "size": 102400,
+      "sha256": "ef08c128af3b2619e968ced1f88987dcb4fc717d3b8c03dd28b32ef4f3d8163f",
+      "size": 103424,
       "version": "0.3.3"
     },
     {

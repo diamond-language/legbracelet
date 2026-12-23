@@ -106,7 +106,8 @@ Module functions make them; return one from `init` or `update`.
   `tag` is a Callable, it is called with the time and returns the message.
 - `perform(callable, [args])` calls `callable` on another thread and delivers what it
   returns: a message, a command or nil. The callable and its arguments are copied, so use a
-  method or top-level def that doesn't capture local variables.
+  method or top-level def that doesn't capture local variables. Up to 32 run at once, and the rest
+  wait their turn.
 - `exec(argv, tag)` gives the terminal to a command, such as `$EDITOR`, until it exits, then
   delivers an `ExecMsg` (or calls `tag` with the status, when it's a Callable).
 - `suspend()` stops the program the way Ctrl-Z does in a shell; `fg` brings it back with a

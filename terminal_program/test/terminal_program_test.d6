@@ -430,5 +430,45 @@ check("bad protocol", true, begin
 rescue problem: ArgumentError
   true
 end)
+# A thread that ends just after it was asked about.
+class EndsSoon
+  def initialize()
+    @asked = 0
+  end
+  def alive?()
+    @asked += 1
+    @asked == 1
+  end
+end
+soon = [EndsSoon.new(), nil]
+finished, running = TerminalProgram::Program.sort_workers([soon])
+check("no worker is lost", [0, 1], [finished.length(), running.length()])
+finished, running = TerminalProgram::Program.sort_workers(running)
+check("it's collected next", [1, 0], [finished.length(), running.length()])
+
+# More calls than a process may have threads.
+def brief(n: Int)
+  sleep(0.001 * (n % 7))
+  n
+end
+class Crowd
+  def initialize()
+    @sum = 0
+    @got = 0
+  end
+  def sum() = @sum
+  def init() = TerminalProgram.batch((1..150).to_a().map() do |n| TerminalProgram.perform(brief, [n]) end)
+  def update(msg)
+    return nil unless msg.is_a?(Int)
+    @sum += msg
+    @got += 1
+    @got == 150 ? TerminalProgram.quit() : nil
+  end
+  def view() = ""
+end
+crowd = Crowd.new()
+TerminalProgram::Program.new(crowd, {"input": nil, "output": TerminalProgram::Recorder.new(), "signals": false}).run()
+check("a crowd of calls", 11325, crowd.sum())
+
 puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
 exit(1) if STATS["failures"] > 0

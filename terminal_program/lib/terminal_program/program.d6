@@ -22,6 +22,9 @@ module TerminalProgram
   ## - `"output"`: where to draw, any object with `write` and `flush` (STDOUT).
   ## - `"size"`: `[width, height]` when the output isn't a terminal (`[80, 24]`).
   class Program
+    # The most calls of `perform` that run at once.
+    WORKERS = 32
+
     def initialize(model, options: Hash = {})
       @model = model
       @options = options
@@ -113,6 +116,8 @@ module TerminalProgram
       @queue = []
       @timers = []
       @workers = []
+      # Calls for `perform` that wait for a thread.
+      @jobs = []
       @printed = []
       @release = nil
       @done = false
@@ -274,8 +279,7 @@ module TerminalProgram
         @queue.push(tag.is_a?(Callable) ? tag.call(time) : TerminalProgram::TickMsg.new(time, tag))
         self.finished(timer[2])
       end
-      finished = @workers.reject() do |worker| worker[0].alive?() end
-      @workers = @workers.select() do |worker| worker[0].alive?() end
+      finished, @workers = TerminalProgram::Program.sort_workers(@workers)
       finished.each() do |worker|
         result = worker[0].join()
         if result.is_a?(TerminalProgram::Cmd)
@@ -284,6 +288,38 @@ module TerminalProgram
           @queue.push(result)
         end
         self.finished(worker[1])
+      end
+      self.start_jobs()
+    end
+
+    # The workers that finished and those that haven't. Each is asked once: one that ends between
+    # two questions would be in neither.
+    def self.sort_workers(workers: Array) -> Array
+      finished = []
+      running = []
+      workers.each() do |worker|
+        if worker[0].alive?()
+          running.push(worker)
+        else
+          finished.push(worker)
+        end
+      end
+      [finished, running]
+    end
+
+    # Gives waiting calls a thread each, while there's room.
+    def start_jobs()
+      while !@jobs.empty?() && @workers.length() < WORKERS
+        callable, args, waiter = @jobs[0]
+        begin
+          thread = Thread.new(terminal_program_apply, callable, args)
+        rescue problem: ThreadError
+          # A process may only have so many, counting finished ones that weren't collected as
+          # garbage yet: the call waits for the next turn.
+          return nil
+        end
+        @jobs.shift()
+        @workers.push([thread, waiter])
       end
     end
 
@@ -368,7 +404,8 @@ module TerminalProgram
         @timers.push([Time.monotonic() + (target - now), cmd, waiter])
       when :perform
         self.wait_on(waiter)
-        @workers.push([Thread.new(terminal_program_apply, args[0], args[1]), waiter])
+        @jobs.push([args[0], args[1], waiter])
+        self.start_jobs()
       when :exec
         self.wait_on(waiter)
         @release = TerminalProgram::Cmd.new(:exec, [args[0], args[1], waiter])
@@ -473,7 +510,7 @@ module TerminalProgram
       now = Time.monotonic()
       @timers.each() do |timer| wait = [wait, timer[0] - now].min() end
       wait = [wait, @last_frame + 1.0 / @fps - now].min() if @dirty || !@printed.empty?()
-      wait = [wait, 0.01].min() unless @workers.empty?()
+      wait = [wait, 0.01].min() unless @workers.empty?() && @jobs.empty?()
       wait = [wait, 0.05].min() if @keys.pending?() || @replies.pending?()
       wait = 0.0 unless @queue.empty?()
       milliseconds = [(wait * 1000).ceil(), 0].max()
