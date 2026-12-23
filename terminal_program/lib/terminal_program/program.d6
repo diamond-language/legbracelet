@@ -225,7 +225,8 @@ module TerminalProgram
     def size() -> Array
       if @output == STDOUT || @output == STDERR
         rows = @output.winsize()
-        return [rows[1], rows[0]] if rows != nil
+        # A terminal that never learned its size, as over some ssh connections, says 0.
+        return [rows[1], rows[0]] if rows != nil && rows[0] > 0 && rows[1] > 0
       end
       @options["size"] || [80, 24]
     end
