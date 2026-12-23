@@ -196,7 +196,8 @@ module TerminalSsh
         "ClientAliveCountMax 4"
       ]
       lines = lines + self.who_may_log_in(directory)
-      lines.push("ChannelTimeout session=#{@options["idle"].to_i()}") if @options["idle"] != nil
+      # Some versions call a session `session:shell` or `session:command`.
+      lines.push("ChannelTimeout session*=#{@options["idle"].to_i()}") if @options["idle"] != nil
       if @options["banner"] != nil
         path = File.join(directory, "banner-#{self.port()}")
         self.write_private(path, @options["banner"].chomp() + "\n", 0o600)

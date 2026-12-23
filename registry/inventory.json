@@ -92,13 +92,13 @@
     },
     {
       "archive": "terminal_ssh.tar",
-      "code_sha256": "63162e33804fb7d306db4fd783135db1cc7b202d436da9606a1e784504fcf7e3",
+      "code_sha256": "55587a9579ca3ea0c57489a4e08c64b028f6d2211807be52e6017af167058a8a",
       "dependencies": {
         "terminal_log": "^0.1.1",
         "terminal_program": "^0.3.3"
       },
       "name": "terminal_ssh",
-      "sha256": "9c6f30dabfc81ffddeea96c96ce089faef651a32ccc7c6bb99968e76ecb9abd2",
+      "sha256": "a11934cf667a140e98f09da10ef4f5f2038b5dbf98d1e3c0e24c63d2a886d266",
       "size": 56832,
       "version": "0.1.0"
     }
