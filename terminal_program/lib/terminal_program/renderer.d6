@@ -108,8 +108,9 @@ module TerminalProgram
         out.append(line + "\e[K")
         rewritten.push(index)
       end
-      if lines.length() < @rendered
+      if lines.length() < @rendered && lines.length() < height
         # Erase the rows the last view had below this one, then step back up to the last line.
+        # A view as tall as the terminal has none, and the newline would scroll it.
         out.append("\r\n\e[J\e[1A")
       end
       @last = lines
