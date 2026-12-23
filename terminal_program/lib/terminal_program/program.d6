@@ -477,7 +477,7 @@ module TerminalProgram
       wait = 0.0 unless @queue.empty?()
       milliseconds = [(wait * 1000).ceil(), 0].max()
       if @tty
-        ready = IO.poll([STDIN], [], milliseconds)["readable"][0]
+        ready = IO.poll([STDIN, @inbox], [], milliseconds)["readable"][0]
         return nil unless ready
         bytes = STDIN.readpartial(256)
         if bytes == nil
@@ -487,7 +487,7 @@ module TerminalProgram
         self.input(bytes)
         @keys_since = Time.monotonic()
       elsif milliseconds > 0 && @queue.empty?()
-        sleep(milliseconds / 1000.0)
+        IO.poll([@inbox], [], milliseconds)
       end
     end
 
