@@ -100,16 +100,15 @@ module TerminalForms
     def view() -> String = @state == :normal ? @spinner.view() + " " + @title_style.render(@title) : ""
 
     def run(options: Hash = {})
-      output = IO.tty?(:stdout) || !IO.tty?(:stderr) ? STDOUT : STDERR
       @state = :normal
       @result = nil
       if @accessible
-        prompter = TerminalForms::Prompter.new("", options["output"] || output)
+        prompter = TerminalForms::Prompter.new("", options["output"] || (IO.tty?(:stdout) || !IO.tty?(:stderr) ? STDOUT : STDERR))
         prompter.say(@title_style.render(@title))
         @result = terminal_forms_work(@action, @args)
         @state = :completed
       else
-        TerminalProgram::Program.new(self, {"output": output}.merge(options)).run()
+        TerminalForms.run_program(self, options)
         @state = :aborted if @state == :normal
       end
       return nil if @result == nil

@@ -2,12 +2,12 @@
   "cuts": [
     {
       "archive": "terminal_paint.tar",
-      "code_sha256": "95b46c0dee2e25e30392b8724d35f813b7985e6e674ac402de03323241e63395",
+      "code_sha256": "0484e5d76e11b1fc825ed9aa2e971e8e60f4ccda423ef0373ba7f0e509cbf175",
       "dependencies": {},
       "name": "terminal_paint",
-      "sha256": "b88891c06137c5b3723f849744c90d1ff06d1ad40863d9db2059fd184dadedeb",
-      "size": 125952,
-      "version": "0.2.0"
+      "sha256": "2016add187fd93f1139976030d7d90adfca8100e219ebf4356cbc4909c40c877",
+      "size": 126464,
+      "version": "0.2.1"
     },
     {
       "archive": "terminal_program.tar",
@@ -35,16 +35,16 @@
     },
     {
       "archive": "terminal_forms.tar",
-      "code_sha256": "09d5fbd6f57f8b2f82666931b1ca63466cccf4dd69d87427ef84fe49368f8f66",
+      "code_sha256": "6055ec6013abd2f5515c404f3c5a5060e9d6db884a12b6238c662ad8f9997ef9",
       "dependencies": {
         "terminal": "^0.3.0",
-        "terminal_paint": "^0.2.0",
+        "terminal_paint": "^0.2.1",
         "terminal_program": "^0.3.2",
         "terminal_widgets": "^0.3.1"
       },
       "name": "terminal_forms",
-      "sha256": "ee97762ea69dd37fb927b61a8b75bf7b127b9fd5d87fd3bf58f518e878193087",
-      "size": 125440,
+      "sha256": "56f6c0a861621170dcd0f031e635a075c5bd49ced4c82df396309dc07de841ed",
+      "size": 125952,
       "version": "0.1.0"
     },
     {

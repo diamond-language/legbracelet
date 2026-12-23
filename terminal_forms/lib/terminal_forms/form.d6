@@ -325,13 +325,12 @@ module TerminalForms
     ## capture what the program prints.
     def run(options: Hash = {}) -> Bool
       return self.run_accessible(options) if @accessible
-      output = IO.tty?(:stdout) || !IO.tty?(:stderr) ? STDOUT : STDERR
       submit = @submit_command
       cancel = @cancel_command
       @submit_command = TerminalProgram.quit()
       @cancel_command = TerminalProgram.quit()
       begin
-        TerminalProgram::Program.new(self, {"output": output}.merge(options)).run()
+        TerminalForms.run_program(self, options)
       ensure
         @submit_command = submit
         @cancel_command = cancel

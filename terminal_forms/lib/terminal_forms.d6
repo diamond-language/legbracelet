@@ -37,6 +37,16 @@ module TerminalForms
     style.render(TerminalPaint.wrap(text, [width, 1].max()).join("\n"))
   end
 
+  # Runs `model` as a program. It draws on standard error, in that stream's colors, when
+  # standard output isn't a terminal, so what a script prints can be captured.
+  def self.run_program(model, options: Hash)
+    aside = !options.key?("output") && !IO.tty?(:stdout) && IO.tty?(:stderr)
+    return TerminalProgram::Program.new(model, options).run() unless aside
+    TerminalPaint.with_profile(TerminalPaint.detect_profile(:stderr)) do
+      TerminalProgram::Program.new(model, options.merge({"output": STDERR})).run()
+    end
+  end
+
   ## Runs one field on its own, without help. Returns true when it was answered. Fields have
   ## this as `run`.
   def self.run(field: TerminalForms::Field, options: Hash = {}) -> Bool
