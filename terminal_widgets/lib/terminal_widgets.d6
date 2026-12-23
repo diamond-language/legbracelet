@@ -18,6 +18,7 @@
 ## ["h", "i", "left", "!"].each() do |key| input.update(key) end
 ## input.value()   # => "h!i"
 ## ```
+require_cut "terminal_motion"
 require_cut "terminal_paint"
 require_cut "terminal_program"
 

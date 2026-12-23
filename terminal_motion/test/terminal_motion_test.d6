@@ -1,0 +1,81 @@
+# Tests for the terminal_motion cut: `bash test.sh`.
+
+require_cut "terminal_motion"
+
+STATS = {"checks" => 0, "failures" => 0}
+
+def check(name: String, expected, actual)
+  STATS["checks"] += 1
+  return if actual == expected
+  STATS["failures"] += 1
+  puts("FAIL #{name}")
+  puts("  expected: #{expected.inspect()}")
+  puts("  actual:   #{actual.inspect()}")
+end
+
+# The positions after each of `steps` steps from 0 to 100.
+def path(spring: TerminalMotion::Spring, steps: Int) -> Array
+  position = 0.0
+  velocity = 0.0
+  (1..steps).to_a().map() do |step|
+    position, velocity = spring.update(position, velocity, 100.0)
+    position
+  end
+end
+
+# The same motion worked out the slow way, in tiny steps of the spring's equation.
+def simulated(seconds: Float, frequency: Float, damping: Float) -> Float
+  position = -100.0
+  velocity = 0.0
+  steps = 200000
+  step = seconds / steps
+  steps.times() do
+    velocity += (-frequency * frequency * position - 2.0 * damping * frequency * velocity) * step
+    position += velocity * step
+  end
+  position + 100.0
+end
+
+FRAME = TerminalMotion.fps(60)
+check("fps", 1.0 / 60, FRAME)
+[[0.2, "under"], [1.0, "critically"], [2.5, "over"]].each() do |row|
+  damping, kind = row
+  moved = path(TerminalMotion::Spring.new(FRAME, 6.0, damping), 30)[-1]
+  check("#{kind} damped follows the equation", true, (moved - simulated(0.5, 6.0, damping)).abs() < 0.05)
+end
+swinging = path(TerminalMotion::Spring.new(FRAME, 6.0, 0.2), 600)
+check("under damped overshoots", true, swinging.max() > 110.0)
+check("and settles", true, (swinging[-1] - 100.0).abs() < 0.01)
+[1.0, 2.5].each() do |damping|
+  steady = path(TerminalMotion::Spring.new(FRAME, 6.0, damping), 600)
+  check("damping #{damping} never overshoots", true, steady.max() <= 100.0 + 0.000001)
+  check("damping #{damping} always gets closer", steady, steady.sort())
+end
+check("damping 1 arrives before 2.5", true, path(TerminalMotion::Spring.new(FRAME, 6.0, 1), 30)[-1] > path(TerminalMotion::Spring.new(FRAME, 6.0, 2.5), 30)[-1])
+forever = path(TerminalMotion::Spring.new(FRAME, 6.0, 0), 6000)
+check("no damping swings forever", [true, true], [forever.drop(5900).max() > 199.0, forever.max() < 200.001])
+big = path(TerminalMotion::Spring.new(0.5, 6.0, 0.5), 1)[0]
+small = path(TerminalMotion::Spring.new(0.01, 6.0, 0.5), 50)[-1]
+check("one big step or many small ones", true, (big - small).abs() < 0.000001)
+check("no pull, no move", [0.0, 7.0], TerminalMotion::Spring.new(FRAME, 0, 1).update(0.0, 7.0, 100.0))
+check("negative settings count as 0", [5.0, 0.0], TerminalMotion::Spring.new(FRAME, -3, -1).update(5, 0, 100))
+check("at rest stays", [100.0, 0.0], TerminalMotion::Spring.new(FRAME, 6, 0.5).update(100, 0, 100))
+check("settled", [true, false, false, true], [TerminalMotion::Spring.settled?(1.0, 0.0, 1.0), TerminalMotion::Spring.settled?(0.9, 0.0, 1.0),
+                                              TerminalMotion::Spring.settled?(1.0, 0.5, 1.0), TerminalMotion::Spring.settled?(0.9, 0.0, 1.0, 0.2)])
+
+ball = TerminalMotion::Projectile.new(0.5, TerminalMotion.vector(0, 0, 1), TerminalMotion.vector(2, 4, 0), TerminalMotion.vector(0, -2))
+check("first step", TerminalMotion.vector(1, 2, 1), ball.update())
+check("slows as it climbs", TerminalMotion.vector(2, 3.5, 1), ball.update())
+check("its velocity", TerminalMotion.vector(2, 2), ball.velocity())
+check("acceleration stays", TerminalMotion.vector(0, -2), ball.acceleration())
+check("gravity", [-9.81, 9.81], [TerminalMotion.gravity().y(), TerminalMotion.terminal_gravity().y()])
+refused = false
+begin
+  TerminalMotion.fps(0)
+rescue problem: ArgumentError
+  refused = true
+end
+check("0 frames a second", true, refused)
+
+puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
+exit(STATS["failures"] == 0 ? 0 : 1)
