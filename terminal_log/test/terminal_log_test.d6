@@ -1,0 +1,126 @@
+# Tests for the terminal_log cut. `bash test.sh` runs them in a project with the local cuts
+# installed.
+
+require_cut "terminal_log"
+
+STATS = {"checks" => 0, "failures" => 0}
+
+def check(name: String, expected, actual)
+  STATS["checks"] += 1
+  return if actual == expected
+  STATS["failures"] += 1
+  puts("FAIL #{name}")
+  puts("  expected: #{expected.inspect()}")
+  puts("  actual:   #{actual.inspect()}")
+end
+
+# Keeps what's written.
+class Sink
+  def initialize()
+    @text = ""
+  end
+  def write(text: String)
+    @text = @text + text
+  end
+  # Everything since the last take, without the last newline.
+  def take() -> String
+    taken = @text.chomp()
+    @text = ""
+    taken
+  end
+end
+
+def noon() = Time.utc(2026, 12, 22, 12, 0, 0)
+
+sink = Sink.new()
+log = TerminalLog::Logger.new(sink)
+def said(sink, result) = sink.take()
+
+# Levels.
+log.debug("no")
+check("debug is off", "", sink.take())
+check("info", "INFO  hi", said(sink, log.info("hi")))
+check("levels", ["WARN  w", "ERROR e", "p"], [said(sink, log.warn("w")), said(sink, log.error("e")), said(sink, log.print("p"))])
+check("level by name", "DEBUG d", said(sink, log.level("DEBUG").debug("d")))
+check("enabled", [true, false], [log.enabled?(:debug), log.level(:error).enabled?(:warn)])
+check("off", ["", ""], [said(sink, log.level(:off).error("x")), said(sink, log.print("x"))])
+log.level(:info)
+check("a level of your own", ["notice", "NOTE important"], [said(sink, log.log(2, "notice")), said(sink, log.styles(TerminalLog::Styles.new().level(2, TerminalPaint::Style.new().set_string("NOTE"))).log(2, "important"))])
+log.styles(TerminalLog::Styles.new())
+refused = false
+begin
+  log.level(:loud)
+rescue problem: ArgumentError
+  refused = true
+end
+check("unknown level", true, refused)
+
+# Fields.
+check("fields", "INFO  baked count=3 kind=\"oat meal\" ok=true note=\"\" none=nil", said(sink, log.info("baked", {"count": 3, "kind": "oat meal", "ok": true, "note": "", "none": nil})))
+check("quoting", "INFO  x a=\"b=c\" q=\"say \\\"hi\\\"\" list=\"[1, 2]\"", said(sink, log.info("x", {"a": "b=c", "q": "say \"hi\"", "list": [1, 2]})))
+check("an exception's message", "ERROR x error=\"no sugar\"", said(sink, log.error("x", {"error": ArgumentError.new("no sugar")})))
+check("escapes can't reach the terminal", "INFO  x v=\"\\e[2J\\r\\a\\x9b\"", said(sink, log.info("x", {"v": "\e[2J\r\a\u009b"})))
+check("several lines", "INFO  x\n  list=\n  │ one\n  │ \\ttwo\n  after=1 more=2", said(sink, log.info("x", {"list": "one\n\ttwo\n", "after": 1, "more": 2})))
+check("fields only", "INFO  a=1", said(sink, log.info("", {"a": 1})))
+check("an exception as the message", "ERROR burnt", said(sink, log.error(RuntimeError.new("burnt"))))
+
+# Options.
+check("prefix and time", "2026/12/22 12:00:00 INFO  Oven: on", said(sink, log.with_prefix("Oven").timestamp().clock(noon).info("on")))
+check("time format", "12:00 hi", said(sink, log.with({}).timestamp(true, "%H:%M").clock(noon).print("hi")))
+child = log.with({"batch": 2}).with({"tray": 1})
+check("with", "INFO  x batch=2 tray=9", said(sink, child.info("x", {"tray": 9})))
+check("the parent is unchanged", "INFO  x", said(sink, log.info("x")))
+def nested(logger) = logger.info("deep")
+def outer(logger) = nested(logger)
+placed = log.with({}).caller()
+check("caller in a function", true, said(sink, nested(placed)).match?(Regexp.new("^INFO  <nested:[0-9]+> deep$")))
+check("a helper is skipped", true, said(sink, outer(placed.with({}).helper("nested"))).include?("<outer:"))
+placed.info("top")
+check("caller outside a function", true, sink.take().match?(Regexp.new("<terminal_log_test\\.d6:[0-9]+> top")))
+def only_line(name: String, line: Int) = line > 0 ? name : "none"
+check("caller format", "INFO  <nested> deep", said(sink, nested(log.with({}).caller(true, only_line))))
+
+# The other formats.
+json = log.with({"batch": 2}).formatter(:json).timestamp().clock(noon).prefix("Oven")
+json.warn("hot \"tray\"", {"degrees": 190.5, "why": RuntimeError.new("x"), "in": [1, noon], "bad": 0.0 / 0.0})
+entry = JSON.parse(sink.take())
+check("json", ["2026/12/22 12:00:00", "warn", "Oven", "hot \"tray\"", 2, 190.5, "x"], ["time", "level", "prefix", "msg", "batch", "degrees", "why"].map() do |key| entry[key] end)
+check("json of anything", ["NaN", 1], [entry["bad"], entry["in"][0]])
+logfmt = log.with({}).formatter(:logfmt)
+check("logfmt", "level=info msg=\"two words\" a=1 empty= none=null bc=\"x\\ny\"", said(sink, logfmt.info("two words", {"a": 1, "empty": "", "none": nil, "b c=": "x\ny"})))
+
+# Colors.
+colored = TerminalLog::Logger.new(sink).profile(:ansi256)
+check("colored", "\e[1;38;5;86mINFO\e[0m  hi \e[2ma\e[0m\e[2m=\e[0m1", said(sink, colored.info("hi", {"a": 1})))
+check("the profile is put back", TerminalPaint.detect_profile(), TerminalPaint.profile())
+bold = TerminalPaint::Style.new().bold()
+own = TerminalLog::Styles.new().key("err", bold).value("err", bold).with("separator", TerminalPaint::Style.new())
+check("styles by key", true, said(sink, colored.styles(own).info("x", {"err": 1})).include?("\e[1merr"))
+check("no colors in a file", false, said(sink, TerminalLog::Logger.new(sink).info("x")).include?("\e"))
+
+# A writer for others.
+out = log.writer()
+out.write("ERROR: bad\nWARN careful\nplain\nINFORMATION\nhalf")
+check("levels from lines", "ERROR bad\nWARN  careful\nINFO  plain\nINFO  INFORMATION", sink.take())
+out.write(" done\n")
+check("an unfinished line waits", "INFO  half done", sink.take())
+out.write("end")
+out.flush()
+check("flush", "INFO  end", sink.take())
+forced = log.writer(:warn)
+forced.write("ERROR x\n")
+check("a fixed level", "WARN  ERROR x", sink.take())
+
+# The shared logger.
+TerminalLog.use(log.with({}).caller())
+def shared() = TerminalLog.info("shared", {"a": 1})
+check("shared", true, said(sink, shared()).match?(Regexp.new("^INFO  <shared:[0-9]+> shared a=1$")))
+
+# Fatal ends the program.
+script = "require_cut \"terminal_log\"\nTerminalLog.fatal(\"over\")\nputs(\"never\")\n"
+File.write("fatal.d6", script)
+ended = Process.run([ENV["DIAMOND_BIN"] || "d6", "fatal.d6"])
+check("fatal", [1, "", true], [ended.exit_code(), ended.stdout(), ended.stderr().end_with?("FATAL over\n")])
+
+puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
+exit(STATS["failures"] == 0 ? 0 : 1)

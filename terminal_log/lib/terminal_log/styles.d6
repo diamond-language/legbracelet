@@ -1,0 +1,67 @@
+module TerminalLog
+  ## How each part of a text line looks: `timestamp`, `caller`, `prefix`, `message`, `key`,
+  ## `value` and `separator` (the `=`), and each level's label. Every method returns a changed
+  ## copy.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_log"
+  ##
+  ## red = TerminalPaint::Style.new().foreground(204)
+  ## styles = TerminalLog::Styles.new()
+  ##   .level(:error, red.set_string("ERROR!!").padding(0, 1).reverse())
+  ##   .key("err", red)
+  ##   .value("err", red.bold())
+  ## styles.for_level(8).value()   # => "ERROR!!"
+  ## ```
+  class Styles
+    def initialize(parts = nil, levels = nil, keys: Hash = {}, values: Hash = {})
+      plain = TerminalPaint::Style.new()
+      faint = plain.faint()
+      @parts = parts || {
+        "timestamp" => plain, "caller" => faint, "prefix" => plain.bold().faint(), "message" => plain,
+        "key" => faint, "value" => plain, "separator" => faint
+      }
+      @levels = levels || {
+        -4 => TerminalLog::Styles.label("DEBUG", 63), 0 => TerminalLog::Styles.label("INFO", 86),
+        4 => TerminalLog::Styles.label("WARN", 192), 8 => TerminalLog::Styles.label("ERROR", 204),
+        12 => TerminalLog::Styles.label("FATAL", 134)
+      }
+      @keys = keys
+      @values = values
+    end
+
+    # The usual look of a level: a bold word, five columns wide.
+    def self.label(text: String, color: Int) -> TerminalPaint::Style
+      TerminalPaint::Style.new().set_string(text).bold().width(5).foreground(color)
+    end
+
+    ## Changes the look of one of the parts.
+    def with(part: String, style: TerminalPaint::Style) -> TerminalLog::Styles
+      raise ArgumentError.new("no part #{part}: use #{@parts.keys().join(", ")}") unless @parts.key?(part)
+      TerminalLog::Styles.new(@parts.merge({part => style}), @levels, @keys, @values)
+    end
+
+    ## Changes a level's label, or gives one to a level of your own: `style`'s string is the
+    ## label.
+    def level(level, style: TerminalPaint::Style) -> TerminalLog::Styles
+      TerminalLog::Styles.new(@parts, @levels.merge({TerminalLog.rank(level) => style}), @keys, @values)
+    end
+
+    ## Changes the look of the key `name`.
+    def key(name: String, style: TerminalPaint::Style) -> TerminalLog::Styles
+      TerminalLog::Styles.new(@parts, @levels, @keys.merge({name => style}), @values)
+    end
+
+    ## Changes the look of the values of `name`.
+    def value(name: String, style: TerminalPaint::Style) -> TerminalLog::Styles
+      TerminalLog::Styles.new(@parts, @levels, @keys, @values.merge({name => style}))
+    end
+
+    def part(name: String) -> TerminalPaint::Style = @parts[name]
+
+    ## The label of the level `rank`, or nil when it has none.
+    def for_level(rank: Int) = @levels[rank]
+    def for_key(name: String) -> TerminalPaint::Style = @keys[name] || @parts["key"]
+    def for_value(name: String) -> TerminalPaint::Style = @values[name] || @parts["value"]
+  end
+end
