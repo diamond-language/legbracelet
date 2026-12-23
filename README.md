@@ -11,6 +11,9 @@ package) published to the [registry](https://cuts.rolld6.codes):
 | [terminal_markdown](terminal_markdown) | [Glamour](https://github.com/charmbracelet/glamour) | Markdown drawn for the terminal, with highlighted code |
 | [terminal_program](terminal_program) | [Bubble Tea](https://github.com/charmbracelet/bubbletea) | Programs as a model, update and view: messages, commands, timers and a diffing renderer |
 | [terminal_forms](terminal_forms) | [Huh](https://github.com/charmbracelet/huh) | Forms and prompts: text, choices, confirmations and files, with validation, themes and an accessible mode |
+| [terminal_motion](terminal_motion) | [Harmonica](https://github.com/charmbracelet/harmonica) | Springs and projectiles for animations |
+| [terminal_log](terminal_log) | [Log](https://github.com/charmbracelet/log) | Leveled, colorful logs with fields, prefixes and styles, or JSON and logfmt |
+| [terminal_cli](terminal_cli) | [Fang](https://github.com/charmbracelet/fang) | Command-line programs: commands, flags, styled help and errors, completions and man pages |
 
 They build on the [terminal](https://github.com/diamond-language/d6/tree/main/packages/terminal)
 cut from the d6 repository, which reads keys and the mouse and redraws the screen. Install

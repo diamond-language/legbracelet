@@ -1,0 +1,363 @@
+module TerminalCli
+  ## A command: a program, or one of the commands under it. Its setters return it, so they
+  ## chain.
+  ##
+  ## `usage` is its name and what it takes, the way help shows it: `<what>` must be given,
+  ## `[where]` may be, and `...` after either means any number more. Other counts are refused.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_cli"
+  ##
+  ## copy = TerminalCli::Command.new("copy <from>... <to>")
+  ## copy.name()    # => "copy"
+  ## copy.takes()   # => [2, nil]
+  ## ```
+  class Command
+    def initialize(usage: String)
+      words = TerminalCli::Command.usage_words(usage)
+      raise ArgumentError.new("a command needs a name") if words.empty?() || words[0].start_with?("<") || words[0].start_with?("[")
+      @name = words[0]
+      @takes = words.drop(1)
+      @summary = ""
+      @details = ""
+      @example = ""
+      @version = nil
+      @aliases = []
+      @group = ""
+      @groups = {}
+      @hidden = false
+      @helper = false
+      @deprecated = nil
+      @flags = []
+      @children = []
+      @parent = nil
+      @block = nil
+      @before = nil
+      @after = nil
+      @complete = nil
+      @sections = []
+      @theme = nil
+    end
+
+    # The words of a usage line; one in brackets may have spaces.
+    def self.usage_words(usage: String) -> Array
+      words = []
+      depth = 0
+      usage.split(" ").each() do |word|
+        if depth > 0
+          words[-1] = words[-1] + " " + word
+        else
+          words.push(word) if word != ""
+        end
+        depth += word.count("[<") - word.count("]>")
+      end
+      words
+    end
+
+    attr name, example, group, hidden, helper, block, parent
+
+    ## One line saying what it does.
+    def summary(text: String)
+      @summary = text
+      self
+    end
+
+    ## What its own help says, in place of the summary.
+    def details(text: String)
+      @details = text
+      self
+    end
+
+    ## Uses of it, one a line, which help colors. A line starting with `# ` is a comment.
+    def examples(text: String)
+      @example = text
+      self
+    end
+
+    ## Gives it `--version`, and `-v` unless a flag has that. `commit` is shown short, after it.
+    def version(text: String, commit: String = "")
+      @version = commit == "" ? text : "#{text} (#{commit.slice(0, 7)})"
+      self
+    end
+
+    ## Other names it answers to.
+    def aliases(*names)
+      @aliases = names
+      self
+    end
+
+    ## Leaves it out of help and completions.
+    def hide()
+      @hidden = true
+      self
+    end
+
+    ## Says so on standard error when it's used, with `instead`, and leaves it out of help.
+    def deprecate(instead: String)
+      @deprecated = instead
+      self.hide()
+    end
+
+    ## Adds a flag: its name, what it is unless given (see `Flag` for how this decides what it
+    ## takes) and what it's for. Options:
+    ##
+    ## | Option | |
+    ## |---|---|
+    ## | `short` | One character for `-x` |
+    ## | `choices` | An Array of the only Strings it may be |
+    ## | `required` | Refuses to run without it |
+    ## | `inherited` | The commands under this one have it too |
+    ## | `count` | Each use adds one, as in `-vvv` |
+    ## | `complete` | Called with what's typed so far, gives an Array of completions |
+    ## | `hidden` | Leaves it out of help |
+    def flag(name: String, default, description: String, options: Hash = {})
+      taken = @flags.find() do |flag| flag.name() == name || (flag.short() != nil && flag.short() == options["short"]) end
+      raise ArgumentError.new("#{@name} already has #{taken.label()}") if taken != nil
+      @flags.push(TerminalCli::Flag.new(name, default, description, options))
+      self
+    end
+
+    ## Adds commands under this one, in the order help shows them.
+    def add(*commands)
+      commands.each() do |command|
+        clash = ([command.name()] + command.other_names()).find() do |name| self.child(name) != nil end
+        raise ArgumentError.new("#{@name} already has a command #{clash}") if clash != nil
+        command.put_under(self)
+        @children.push(command)
+      end
+      self
+    end
+
+    ## Adds a heading for some of the commands under this one, which `in_group(id)` puts there.
+    def add_group(id: String, title: String)
+      @groups[id] = title
+      self
+    end
+
+    def in_group(id: String)
+      @group = id
+      self
+    end
+
+    ## What it does: the block gets a `Call`. A command without one shows its help. Anything the
+    ## block raises is shown as an error and makes the status 1; call `exit` for another status.
+    def run(&block)
+      @block = block
+      self
+    end
+
+    ## Runs before this command and any under it, with the `Call`: a place for setup all of them
+    ## share. The outermost goes first.
+    def before(&block)
+      @before = block
+      self
+    end
+
+    ## Runs after this command and any under it, unless it failed. The outermost goes last.
+    def after(&block)
+      @after = block
+      self
+    end
+
+    ## Completes arguments: called with what's typed of this one and the arguments before it, gives
+    ## an Array of words, or of `[word, description]`. Without one, shells complete file names.
+    def complete(&block)
+      @complete = block
+      self
+    end
+
+    ## Adds a section to the end of its help: `[name, description]` rows, a paragraph, or both.
+    def section(title: String, rows: Array, text: String = "")
+      @sections.push([title, rows, text])
+      self
+    end
+
+    ## The colors of help and errors, for this and every command under it: called with whether the
+    ## background is dark, gives a `Theme`.
+    def theme(theme)
+      @theme = theme
+      self
+    end
+
+    def get_summary() -> String = @summary
+    def get_details() -> String = @details == "" ? @summary : @details
+    def get_version() = @version
+    def other_names() -> Array = @aliases
+    def groups() -> Hash = @groups
+    def children() -> Array = @children
+    def flags() -> Array = @flags
+    def sections() -> Array = @sections
+    def completer() = @complete
+    def argument_words() -> Array = @takes
+
+    def put_under(parent: TerminalCli::Command)
+      raise ArgumentError.new("#{@name} is already under #{@parent.name()}") if @parent != nil
+      @parent = parent
+    end
+
+    ## The fewest and most arguments it takes; nil for no limit.
+    def takes() -> Array
+      fewest = (@takes.select() do |word| word.start_with?("<") end).length()
+      endless = @takes.any?() do |word| word.end_with?("...") || word.end_with?("...]") end
+      [fewest, endless ? nil : @takes.length()]
+    end
+
+    def root() -> TerminalCli::Command = @parent == nil ? self : @parent.root()
+
+    ## Its name after those of the commands above it.
+    def path() -> String = @parent == nil ? @name : "#{@parent.path()} #{@name}"
+
+    ## From the outermost command to this one.
+    def line_of() -> Array = @parent == nil ? [self] : @parent.line_of() + [self]
+
+    # The command under this one with a name or alias.
+    def child(name: String)
+      @children.find() do |command| command.name() == name || command.other_names().include?(name) end
+    end
+
+    def child_names() -> Array
+      shown = @children.reject() do |command| command.hidden() end
+      shown.map() do |command| command.name() end
+    end
+
+    ## Its flags and those it inherits, and `--help` and `--version`.
+    def all_flags() -> Array
+      found = @flags + self.inherited_flags()
+      found.push(self.built_in("help", "h", "help for #{@name}", found)) unless found.any?() do |flag| flag.name() == "help" end
+      if @version != nil && !found.any?() do |flag| flag.name() == "version" end
+        found.push(self.built_in("version", "v", "version of #{@name}", found))
+      end
+      found
+    end
+
+    def built_in(name: String, short: String, description: String, others: Array) -> TerminalCli::Flag
+      free = others.none?() do |flag| flag.short() == short end
+      TerminalCli::Flag.new(name, false, description, free ? {"short": short} : {})
+    end
+
+    # What the commands above pass down, the nearest first, without those it has itself.
+    def inherited_flags() -> Array
+      return [] if @parent == nil
+      own = @flags.map() do |flag| flag.name() end
+      above = @parent.flags().select() do |flag| flag.inherited?() end
+      (above + @parent.inherited_flags()).reject() do |flag| own.include?(flag.name()) end
+    end
+
+    def find_flag(name: String) = self.all_flags().find() do |flag| flag.name() == name end
+    def find_short(letter: String) = self.all_flags().find() do |flag| flag.short() == letter end
+
+    ## Runs the command `words` name, normally `ARGV`, and returns the status to exit with. Call
+    ## it on the outermost command.
+    ##
+    ## Besides your commands it answers `--help`, `--version`, and, when there are commands,
+    ## `help`, `completion` (scripts for bash, zsh, fish and nushell) and the hidden `man`.
+    ##
+    ## `options`, for tests: `output` and `errors`, anything with `write`; `width`; and `profile`,
+    ## the colors, as `TerminalPaint` names them.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_cli"
+    ##
+    ## errors = File.open("errors.txt", "w")
+    ## app = TerminalCli::Command.new("oven")
+    ## app.execute(["--fast"], {"errors": errors})   # => 1
+    ## errors.close()
+    ## File.read("errors.txt")   # => "unknown flag \"--fast\" for \"oven\"\n"
+    ## ```
+    def execute(words: Array, options: Hash = {}) -> Int
+      output = options["output"] || STDOUT
+      errors = options["errors"] || STDERR
+      screen = TerminalCli::Help.new(self, output, errors, options)
+      if words.length() > 0 && words[0] == "__complete"
+        output.write(TerminalCli::Completion.answer(self, words.drop(1)))
+        return 0
+      end
+      self.add_helpers()
+      begin
+        self.dispatch(words, output, errors, screen)
+        0
+      rescue problem
+        screen.error(problem)
+        1
+      end
+    end
+
+    # The commands every program with commands gets, unless it has its own.
+    def add_helpers()
+      return nil if @children.empty?()
+      helpers = [TerminalCli::Completion.command(self), TerminalCli::Help.command(self), TerminalCli::ManPage.command(self)]
+      helpers.each() do |command|
+        self.add(command.mark_helper()) if self.child(command.name()) == nil
+      end
+    end
+
+    # Marks a command that every program has, which its man page needn't explain.
+    def mark_helper()
+      @helper = true
+      self
+    end
+
+    def dispatch(words: Array, output, errors, screen: TerminalCli::Help)
+      parser = TerminalCli::Parser.new(self)
+      wanted = nil
+      begin
+        parser.read(words)
+      rescue problem: TerminalCli::UsageError
+        # Help was asked for before the mistake, so that's what matters.
+        raise problem unless parser.values()["help"] == true
+      end
+      command = parser.command()
+      return screen.show(command) if parser.values()["help"] == true
+      if parser.values()["version"] == true && command.get_version() != nil
+        return output.write("#{command.path()} version #{command.get_version()}\n")
+      end
+      return screen.show(command) if command.block() == nil
+      command.check(parser)
+      command.warn_deprecated(errors)
+      call = TerminalCli::Call.new(command, parser.args(), parser.values(), output, errors, screen)
+      line = command.line_of()
+      line.each() do |each| each.call_before(call) end
+      command.block().call(call)
+      line.reverse().each() do |each| each.call_after(call) end
+      nil
+    end
+
+    def call_before(call: TerminalCli::Call) = @before == nil ? nil : @before.call(call)
+    def call_after(call: TerminalCli::Call) = @after == nil ? nil : @after.call(call)
+
+    def warn_deprecated(errors)
+      errors.write("#{self.path()} is deprecated: #{@deprecated}\n") if @deprecated != nil
+    end
+
+    # Raises for a wrong number of arguments or a missing flag.
+    def check(parser: TerminalCli::Parser)
+      given = parser.args().length()
+      fewest, most = self.takes()
+      if given < fewest
+        needed = @takes.select() do |word| word.start_with?("<") end
+        raise TerminalCli::UsageError.new("#{self.path()} needs #{needed.drop(given).join(" ")}")
+      end
+      if most != nil && given > most
+        wanted = most == 0 ? "no arguments" : "at most #{most} argument#{most == 1 ? "" : "s"}"
+        raise TerminalCli::UsageError.new("#{self.path()} takes #{wanted}, but got #{given}")
+      end
+      missing = self.all_flags().select() do |flag| flag.required?() && !parser.values().key?(flag.name()) end
+      return nil if missing.empty?()
+      names = missing.map() do |flag| "--" + flag.name() end
+      raise TerminalCli::UsageError.new("#{self.path()} needs #{names.join(" and ")}")
+    end
+
+    # The theme set here or above.
+    def find_theme(dark: Bool) -> TerminalCli::Theme
+      return @theme.call(dark) if @theme != nil
+      @parent == nil ? TerminalCli::Theme.standard(dark) : @parent.find_theme(dark)
+    end
+
+    ## Its man page, as `man` reads it, with every command under it. `app man` writes it.
+    def man_page() -> String = TerminalCli::ManPage.new(self).to_s()
+
+    ## A script that completes this program's commands, flags and arguments in `shell`: `"bash"`,
+    ## `"zsh"`, `"fish"` or `"nushell"`. `app completion bash` writes it.
+    def completion_script(shell: String) -> String = TerminalCli::Completion.script(@name, shell)
+  end
+end

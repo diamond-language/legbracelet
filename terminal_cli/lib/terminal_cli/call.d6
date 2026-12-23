@@ -1,0 +1,155 @@
+module TerminalCli
+  ## One use of a command, which its `run` block gets: the arguments, the flags, and where to
+  ## write.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_cli"
+  ##
+  ## greet = TerminalCli::Command.new("greet <name>").flag("loud", false, "shout")
+  ## greet.run() do |call|
+  ##   name = call.args()[0]
+  ##   call.say(call["loud"] ? name.upcase() : name)
+  ## end
+  ## greet.execute(["Ada", "--loud"])   # => 0
+  ## # ADA
+  ## ```
+  class Call
+    def initialize(command: TerminalCli::Command, args: Array, values: Hash, output, errors, screen: TerminalCli::Help)
+      @command = command
+      @args = args
+      @values = values
+      @output = output
+      @errors = errors
+      @screen = screen
+    end
+
+    ## The command being run.
+    def command() -> TerminalCli::Command = @command
+    ## The arguments that aren't flags, in order.
+    def args() -> Array = @args
+    ## Where to write: standard output, unless `execute` got another.
+    def output() = @output
+    ## Where to write errors and progress: standard error, unless `execute` got another.
+    def errors() = @errors
+
+    ## The value of a flag, its default when it wasn't given. A name the command has no flag of
+    ## raises `ArgumentError`.
+    def [](name: String)
+      return @values[name] if @values.key?(name)
+      flag = @command.find_flag(name)
+      raise ArgumentError.new("#{@command.path()} has no flag --#{name}") if flag == nil
+      flag.default() == nil && flag.count?() ? 0 : flag.default()
+    end
+
+    ## Whether a flag was on the command line, even with its default as the value.
+    def given?(name: String) -> Bool = @values.key?(name)
+
+    ## Shows the help of this command, or of another.
+    def show_help(command = nil) = @screen.show(command || @command)
+
+    ## Writes a line of text to `output`.
+    def say(text = "") = @output.write(text.to_s() + "\n")
+  end
+
+  # Reads command-line words: which command they name, its arguments and its flags.
+  class Parser
+    def initialize(root: TerminalCli::Command)
+      @command = root
+      @args = []
+      @values = {}
+      # The flag that still wants its value, when reading half a line to complete.
+      @waiting = nil
+      @plain = false
+    end
+
+    attr command, args, values, waiting, plain
+
+    def read(words: Array, partial: Bool = false)
+      index = 0
+      while index < words.length()
+        word = words[index]
+        index += 1
+        if @plain || word == "-" || !word.start_with?("-")
+          self.plain_word(word)
+        elsif word == "--"
+          @plain = true
+        else
+          value = index < words.length() ? words[index] : nil
+          index += 1 if self.flag_word(word, value, partial)
+        end
+      end
+      self
+    end
+
+    # A word that isn't a flag: the next command down, or an argument.
+    def plain_word(word: String)
+      below = @plain || !@args.empty?() ? nil : @command.child(word)
+      if below != nil
+        @command = below
+        return nil
+      end
+      if @args.empty?() && !@plain && !@command.children().empty?() && @command.takes()[1] == 0
+        raise TerminalCli::UsageError.new(self.unknown("command", word, word, @command.child_names()))
+      end
+      @args.push(word)
+      nil
+    end
+
+    def unknown(kind: String, shown: String, word: String, names: Array) -> String
+      near = TerminalCli.nearest(word, names)
+      hint = near == nil ? "" : ". Did you mean #{kind == "flag" ? "--" : ""}#{near}?"
+      "unknown #{kind} #{shown.inspect()} for #{@command.path().inspect()}#{hint}"
+    end
+
+    # Reads `--name`, `--name=value`, `-n`, `-nvalue`, `-n=value` or `-abc`. True when it used
+    # `next_word`.
+    def flag_word(word: String, next_word, partial: Bool) -> Bool
+      return self.short_flags(word, next_word, partial) unless word.start_with?("--")
+      name, value = self.split_value(word.slice(2, word.length() - 2))
+      flag = @command.find_flag(name)
+      if flag == nil
+        names = @command.all_flags().reject() do |each| each.hidden?() end.map() do |each| each.name() end
+        raise TerminalCli::UsageError.new(self.unknown("flag", "--" + name, name, names))
+      end
+      self.take(flag, value, next_word, partial)
+    end
+
+    def short_flags(word: String, next_word, partial: Bool) -> Bool
+      letters = word.slice(1, word.length() - 1)
+      while letters != ""
+        letter = letters.slice(0, 1)
+        letters = letters.slice(1, letters.length() - 1)
+        flag = @command.find_short(letter)
+        raise TerminalCli::UsageError.new(self.unknown("flag", "-" + letter, letter, [])) if flag == nil
+        if letters.start_with?("=")
+          return self.take(flag, letters.slice(1, letters.length() - 1), nil, partial)
+        elsif flag.takes_value?()
+          return self.take(flag, letters == "" ? nil : letters, next_word, partial)
+        end
+        self.take(flag, nil, nil, partial)
+      end
+      false
+    end
+
+    def split_value(text: String) -> Array
+      at = text.index("=")
+      return [text, nil] if at == nil
+      [text.slice(0, at), text.slice(at + 1, text.length() - at - 1)]
+    end
+
+    def take(flag: TerminalCli::Flag, value, next_word, partial: Bool) -> Bool
+      used = false
+      if value == nil && flag.takes_value?()
+        if next_word == nil
+          raise TerminalCli::UsageError.new("--#{flag.name()} needs a value") unless partial
+          @waiting = flag
+          return false
+        end
+        value = next_word
+        used = true
+      end
+      @values[flag.name()] = flag.read(value, @values[flag.name()])
+      used
+    end
+  end
+end

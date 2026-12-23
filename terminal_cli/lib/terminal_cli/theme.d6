@@ -1,0 +1,62 @@
+module TerminalCli
+  ## The colors of help and errors: a Hash from each part to a color, as `TerminalPaint`
+  ## takes them, or nil for the terminal's own.
+  ##
+  ## Parts: `text`, `title`, `description`, `block` (behind usage and examples), `program`,
+  ## `command`, `argument`, `dimmed`, `comment`, `flag`, `default`, `string`, `error` and
+  ## `error_text` (the label of an error, and the color behind it).
+  ##
+  ## ```ruby
+  ## require_cut "terminal_cli"
+  ##
+  ## def mine(dark: Bool) = TerminalCli::Theme.standard(dark).with({"title": "#ff8000", "block": nil})
+  ## app = TerminalCli::Command.new("oven").theme(mine)
+  ## mine(true).color("title")   # => "#ff8000"
+  ## ```
+  class Theme
+    PARTS = ["text", "title", "description", "block", "program", "command", "argument", "dimmed",
+             "comment", "flag", "default", "string", "error", "error_text"]
+
+    def initialize(colors: Hash)
+      strange = colors.keys().find() do |part| !PARTS.include?(part) end
+      raise ArgumentError.new("no part #{strange}: use #{PARTS.join(", ")}") if strange != nil
+      @colors = colors
+    end
+
+    ## A theme like this one with some parts changed.
+    def with(colors: Hash) -> TerminalCli::Theme = TerminalCli::Theme.new(@colors.merge(colors))
+    def color(part: String) = @colors[part]
+
+    ## Charm's colors, for a dark or a light background.
+    def self.standard(dark: Bool) -> TerminalCli::Theme
+      base = dark ? "#dfdbdd" : "#3a3943"
+      TerminalCli::Theme.new({
+        "text" => base, "description" => base, "argument" => base,
+        "title" => "#6b50ff",
+        "block" => dark ? "#2f2e36" : "#f1efef",
+        "program" => dark ? "#7272ff" : "#00a4ff",
+        "command" => dark ? "#ff79d0" : "#ff4fbf",
+        "dimmed" => dark ? "#605f6b" : "#858392",
+        "comment" => dark ? "#747282" : "#858392",
+        "flag" => dark ? "#12c78f" : "#0cb37f",
+        "default" => dark ? "#858392" : "#bfbcc8",
+        "string" => dark ? "#ff7f90" : "#ff577d",
+        "error" => "#ff388b", "error_text" => "#fffaf1"
+      })
+    end
+
+    ## The terminal's own 16 colors.
+    def self.ansi(dark: Bool) -> TerminalCli::Theme
+      TerminalCli::Theme.new({
+        "title" => 4, "command" => 6, "flag" => 5, "default" => 13, "string" => 2,
+        "comment" => 8, "dimmed" => 8, "error" => 1, "error_text" => 0
+      })
+    end
+
+    # The style of a part. Inside a block it keeps the block's color behind it.
+    def style(part: String, inside: Bool = false) -> TerminalPaint::Style
+      made = TerminalPaint::Style.new().foreground(@colors[part])
+      inside ? made.background(@colors["block"]) : made
+    end
+  end
+end

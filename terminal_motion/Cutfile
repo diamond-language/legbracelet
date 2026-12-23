@@ -1,0 +1,1 @@
+{"name": "terminal_motion", "version": "0.1.0", "summary": "Springs and projectiles for terminal animations", "license": "MIT", "d6": ">=2.5.0", "maintainers": [{"name": "Chad 'Matrix9180' Ingram", "contact": "https://github.com/diamond-language/legbracelet"}]}

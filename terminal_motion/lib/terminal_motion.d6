@@ -1,0 +1,187 @@
+## Motion for animations: a damped spring, and a thing thrown through the air. A port of
+## Charm's Harmonica. Both are plain numbers a step at a time, so they move anything: a
+## column, a percentage, a color.
+##
+## ```ruby
+## require_cut "terminal_motion"
+##
+## spring = TerminalMotion::Spring.new(TerminalMotion.fps(60), 6.0, 0.5)
+## position = 0.0
+## velocity = 0.0
+## 36.times() do
+##   position, velocity = spring.update(position, velocity, 100.0)
+## end
+## position.round()   # => 116
+## ```
+module TerminalMotion
+  ## The seconds between frames at `n` frames a second, to make a `Spring` or `Projectile` with.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_motion"
+  ##
+  ## TerminalMotion.fps(50)   # => 0.02
+  ## ```
+  def self.fps(n) -> Float
+    raise ArgumentError.new("frames per second must be more than 0") unless n > 0
+    1.0 / n
+  end
+
+  ## A spring that pulls a value to a target. The work is done once, for a fixed time step, so
+  ## an `update` is a few multiplications, and it's exact: any step is stable, however long.
+  ##
+  ## - `delta` is the seconds each `update` covers: `TerminalMotion.fps(60)` for 60 frames a
+  ##   second.
+  ## - `frequency` is how fast it pulls, in radians a second. Around 5 is gentle, 20 brisk.
+  ## - `damping` is how it settles. Under 1 it overshoots and swings back, the more the lower;
+  ##   at 1 it arrives as fast as it can without overshooting; over 1 it arrives slower. At 0
+  ##   it swings forever.
+  ##
+  ## This is Ryan Juckett's damped simple harmonic motion, changed from his C++ to d6; the
+  ## LICENSE has his notice.
+  class Spring
+    def initialize(delta, frequency, damping)
+      delta = delta.to_f()
+      frequency = [frequency.to_f(), 0.0].max()
+      damping = [damping.to_f(), 0.0].max()
+      if frequency < SMALL
+        # Nothing pulls: everything stays where it is.
+        self.keep(1.0, 0.0, 0.0, 1.0)
+      elsif damping > 1.0 + SMALL
+        self.over_damped(delta, frequency, damping)
+      elsif damping < 1.0 - SMALL
+        self.under_damped(delta, frequency, damping)
+      else
+        self.critically_damped(delta, frequency)
+      end
+    end
+
+    # Closer to 0 or 1 than this counts as equal to it.
+    SMALL = 0.000000001
+
+    # What position and velocity each give to the next position and velocity.
+    def keep(position_position: Float, position_velocity: Float, velocity_position: Float, velocity_velocity: Float)
+      @position_position = position_position
+      @position_velocity = position_velocity
+      @velocity_position = velocity_position
+      @velocity_velocity = velocity_velocity
+    end
+
+    # Two decaying exponentials, one slow and one fast.
+    def over_damped(delta: Float, frequency: Float, damping: Float)
+      middle = -frequency * damping
+      spread = frequency * Math.sqrt(damping * damping - 1.0)
+      fast = middle - spread
+      slow = middle + spread
+      fast_decay = Math.exp(fast * delta) / (2.0 * spread)
+      slow_decay = Math.exp(slow * delta) / (2.0 * spread)
+      self.keep(
+        fast_decay * slow - slow_decay * fast,
+        slow_decay - fast_decay,
+        (fast_decay - slow_decay) * fast * slow,
+        slow_decay * slow - fast_decay * fast
+      )
+    end
+
+    # A wave that dies down.
+    def under_damped(delta: Float, frequency: Float, damping: Float)
+      decay = frequency * damping
+      swing = frequency * Math.sqrt(1.0 - damping * damping)
+      left = Math.exp(-decay * delta)
+      sine = left * Math.sin(swing * delta)
+      cosine = left * Math.cos(swing * delta)
+      self.keep(
+        cosine + sine * decay / swing,
+        sine / swing,
+        -sine * swing - sine * decay * decay / swing,
+        cosine - sine * decay / swing
+      )
+    end
+
+    # Straight to the target.
+    def critically_damped(delta: Float, frequency: Float)
+      left = Math.exp(-frequency * delta)
+      self.keep(
+        left + delta * left * frequency,
+        delta * left,
+        -frequency * frequency * delta * left,
+        left - delta * left * frequency
+      )
+    end
+
+    ## Where `position` and `velocity` are one step later on the way to `target`, as
+    ## `[position, velocity]`. Keep both and give them to the next step. The target may change
+    ## at any time; the motion carries on from there.
+    def update(position, velocity, target) -> Array[Float]
+      # The spring pulls to 0, so measure from the target.
+      distance = position.to_f() - target
+      moved = distance * @position_position + velocity * @position_velocity + target
+      [moved, distance * @velocity_position + velocity * @velocity_velocity]
+    end
+
+    ## Whether a value has as good as arrived: within `close` of the target, and that slow.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_motion"
+    ##
+    ## TerminalMotion::Spring.settled?(99.9999, 0.0, 100.0)   # => true
+    ## TerminalMotion::Spring.settled?(100.0, 25.0, 100.0)    # => false
+    ## ```
+    def self.settled?(position, velocity, target, close = 0.001) -> Bool
+      (position - target).abs() <= close && velocity.abs() <= close
+    end
+  end
+
+  ## A point, a velocity or an acceleration, in up to three dimensions.
+  struct Vector(x: Float, y: Float, z: Float)
+    ## `scale` times this one, added to `other`.
+    def times_plus(scale: Float, other: TerminalMotion::Vector) -> TerminalMotion::Vector
+      TerminalMotion::Vector.new(@x * scale + other.x(), @y * scale + other.y(), @z * scale + other.z())
+    end
+  end
+
+  ## A `Vector` of any numbers. `z` may be left out.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_motion"
+  ##
+  ## TerminalMotion.vector(3, 4).x()   # => 3.0
+  ## ```
+  def self.vector(x, y, z = 0) -> TerminalMotion::Vector = TerminalMotion::Vector.new(x.to_f(), y.to_f(), z.to_f())
+
+  ## Gravity where y goes up, as on paper: 9.81 a second, each second, downward.
+  def self.gravity() -> TerminalMotion::Vector = TerminalMotion.vector(0, -9.81)
+
+  ## Gravity where y goes down, as rows do on a terminal.
+  def self.terminal_gravity() -> TerminalMotion::Vector = TerminalMotion.vector(0, 9.81)
+
+  ## Something moving freely: thrown, falling, drifting. Each `update` moves it `delta` seconds
+  ## on.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_motion"
+  ##
+  ## start = TerminalMotion.vector(0, 20)
+  ## ball = TerminalMotion::Projectile.new(TerminalMotion.fps(10), start, TerminalMotion.vector(5, -10), TerminalMotion.terminal_gravity())
+  ## 10.times() do ball.update() end
+  ## [ball.position().x().round(), ball.position().y().round()]   # => [5, 14]
+  ## ```
+  class Projectile
+    def initialize(delta, position: TerminalMotion::Vector, velocity: TerminalMotion::Vector, acceleration: TerminalMotion::Vector)
+      @delta = delta.to_f()
+      @position = position
+      @velocity = velocity
+      @acceleration = acceleration
+    end
+
+    ## Moves it one step and returns its position.
+    def update() -> TerminalMotion::Vector
+      @position = @velocity.times_plus(@delta, @position)
+      @velocity = @acceleration.times_plus(@delta, @velocity)
+      @position
+    end
+
+    def position() -> TerminalMotion::Vector = @position
+    def velocity() -> TerminalMotion::Vector = @velocity
+    def acceleration() -> TerminalMotion::Vector = @acceleration
+  end
+end

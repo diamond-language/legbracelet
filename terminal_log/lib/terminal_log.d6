@@ -1,0 +1,122 @@
+require_cut "terminal_paint"
+
+## Leveled, colorful logs for people reading a terminal. A port of the design of Charm's Log.
+##
+## Log with the functions here, which share one logger, or make your own `Logger`. Every
+## message can carry fields.
+##
+## ```ruby
+## require_cut "terminal_log"
+##
+## TerminalLog.debug("Cookie")   # below the level, so it writes nothing
+## TerminalLog.info("Hello, world!")
+## TerminalLog.error("failed to bake cookies", {"error": "too much sugar"})
+## # 2026/12/22 18:30:00 ERROR failed to bake cookies error="too much sugar"
+## ```
+##
+## For a server, whose logs go to a collector, see d6's `logger` cut; its `debug`, `info`,
+## `warn` and `error` take the same arguments, so either can stand in for the other.
+module TerminalLog
+  # Levels by name, with room between them for your own.
+  RANKS = {"debug" => -4, "info" => 0, "warn" => 4, "error" => 8, "fatal" => 12, "off" => 1000}
+  # The shared logger, once there is one.
+  SHARED = {}
+
+  ## A level as a number: `level` is `:debug`, `:info`, `:warn`, `:error`, `:fatal` or `:off`,
+  ## the same as a String in any case, such as from the environment, or an Int between them.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_log"
+  ##
+  ## TerminalLog.rank("WARN")   # => 4
+  ## TerminalLog.rank(:info)    # => 0
+  ## ```
+  def self.rank(level) -> Int
+    return level if level.is_a?(Int)
+    found = RANKS[level.to_s().downcase()]
+    raise ArgumentError.new("unknown level #{level.inspect()}: use debug, info, warn, error, fatal or off") if found == nil
+    found
+  end
+
+  ## The name of a level's number, or nil for one without.
+  def self.level_name(rank: Int) -> String | Nil = RANKS.keys().find() do |name| RANKS[name] == rank end
+
+  ## The logger the functions here share: it writes to standard error, from `:info` up, with
+  ## the time. Change it with its setters, or put your own in its place with `use`.
+  def self.default() -> TerminalLog::Logger
+    SHARED["logger"] = TerminalLog::Logger.new().timestamp() unless SHARED.key?("logger")
+    SHARED["logger"]
+  end
+
+  def self.use(logger: TerminalLog::Logger)
+    SHARED["logger"] = logger
+  end
+
+  ## Logs with the shared logger, as the methods of `Logger`.
+  def self.debug(message, fields: Hash = {}) = TerminalLog.default().emit(:debug, message, fields)
+  def self.info(message, fields: Hash = {}) = TerminalLog.default().emit(:info, message, fields)
+  def self.warn(message, fields: Hash = {}) = TerminalLog.default().emit(:warn, message, fields)
+  def self.error(message, fields: Hash = {}) = TerminalLog.default().emit(:error, message, fields)
+  def self.print(message, fields: Hash = {}) = TerminalLog.default().emit(nil, message, fields)
+  def self.log(level, message, fields: Hash = {}) = TerminalLog.default().emit(level, message, fields)
+
+  ## Logs at the fatal level with the shared logger and ends the program with status 1.
+  def self.fatal(message, fields: Hash = {})
+    TerminalLog.default().emit(:fatal, message, fields)
+    exit(1)
+  end
+
+  ## `text` with everything that isn't printable written as an escape (`\n`, `\e`, `\x07`), so a
+  ## value can't move the cursor or fake a line. With `quotes`, `"` and `\` are escaped too.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_log"
+  ##
+  ## TerminalLog.escape("a\tb\e[2J")   # => "a\\tb\\e[2J"
+  ## ```
+  def self.escape(text: String, quotes: Bool = false) -> String
+    return text unless text.match?(TerminalLog.unprintable()) || (quotes && (text.include?("\"") || text.include?("\\")))
+    names = {7 => "\\a", 8 => "\\b", 9 => "\\t", 10 => "\\n", 11 => "\\v", 12 => "\\f", 13 => "\\r", 27 => "\\e"}
+    out = StringBuilder.new()
+    text.chars().each() do |char|
+      code = char.ord()
+      if names.key?(code)
+        out.append(names[code])
+      elsif code < 32 || (code >= 127 && code < 160)
+        out.append("\\x%02x" % [code])
+      else
+        out.append("\\") if quotes && (char == "\"" || char == "\\")
+        out.append(char)
+      end
+    end
+    out.to_s()
+  end
+
+  def self.unprintable() -> Regexp = Regexp.new("[\\x00-\\x1f\\x7f]|\\xc2[\\x80-\\x9f]")
+
+  # A field's value as text.
+  def self.text_of(value) -> String
+    return value if value.is_a?(String)
+    return value.message() if value.is_a?(StandardError)
+    return value.inspect() if value.is_a?(Array) || value.is_a?(Hash)
+    value.to_s()
+  end
+
+  # A field's value as JSON takes it: what JSON has no form for becomes text.
+  def self.json_of(value)
+    return value if value == nil || value.is_a?(String) || value.is_a?(Int) || value.is_a?(Bool)
+    if value.is_a?(Float)
+      return value.finite?() ? value : value.to_s()
+    end
+    return value.map() do |item| TerminalLog.json_of(item) end if value.is_a?(Array)
+    if value.is_a?(Hash)
+      made = {}
+      value.each() do |key, item| made[key.to_s()] = TerminalLog.json_of(item) end
+      return made
+    end
+    TerminalLog.text_of(value)
+  end
+end
+
+require "./terminal_log/styles"
+require "./terminal_log/logger"

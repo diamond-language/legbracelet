@@ -154,16 +154,10 @@ module TerminalWidgets
       self.animating?() ? TerminalWidgets.tick_for(@id, @sequence, FRAME) : nil
     end
 
-    # Steps the spring `seconds` forward, in small steps so it stays stable.
+    # Moves the spring `seconds` forward.
     def advance(seconds: Float)
-      left = [seconds, 1.0].min()
-      while left > 0.0
-        step = [left, 1.0 / 240.0].min()
-        pull = -@frequency * @frequency * (@shown - @target) - 2.0 * @damping * @frequency * @velocity
-        @velocity += pull * step
-        @shown += @velocity * step
-        left -= step
-      end
+      spring = TerminalMotion::Spring.new(seconds, @frequency, @damping)
+      @shown, @velocity = spring.update(@shown, @velocity, @target)
       unless self.animating?()
         @shown = @target
         @velocity = 0.0

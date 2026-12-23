@@ -1,0 +1,332 @@
+module TerminalLog
+  ## Writes log lines to `output`: anything with `write`, standard error unless given. The
+  ## setters change the logger and return it, so they chain; `with` and `with_prefix` make a
+  ## new one.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_log"
+  ##
+  ## file = File.open("oven.log", "w")
+  ## oven = TerminalLog::Logger.new(file).level(:debug).prefix("Oven")
+  ## oven.debug("Preheating", {"degrees": 190})
+  ## batch = oven.with({"batch": 2})
+  ## batch.warn("Almost done", {"left": "2 minutes"})
+  ## file.close()
+  ## File.read("oven.log")
+  ## # => "DEBUG Oven: Preheating degrees=190\nWARN  Oven: Almost done batch=2 left=\"2 minutes\"\n"
+  ## ```
+  class Logger
+    def initialize(output = nil)
+      @output = output == nil ? STDERR : output
+      @level = 0
+      @prefix = ""
+      @timestamp = false
+      @time_format = "%Y/%m/%d %H:%M:%S"
+      @clock = nil
+      @caller = false
+      @caller_format = nil
+      @helpers = []
+      @formatter = :text
+      @fields = {}
+      @styles = TerminalLog::Styles.new()
+      @profile = nil
+    end
+
+    ## Writes only messages of `level` and up: a name (`:debug`, `:info`, `:warn`, `:error`,
+    ## `:fatal`, or `:off` for none) or a number.
+    def level(level)
+      @level = TerminalLog.rank(level)
+      self
+    end
+
+    def get_level() -> Int = @level
+
+    ## Whether a message of `level` would be written, to skip work for one that wouldn't.
+    def enabled?(level) -> Bool = TerminalLog.rank(level) >= @level
+
+    ## Goes before each message, with a colon.
+    def prefix(text: String)
+      @prefix = text
+      self
+    end
+
+    def get_prefix() -> String = @prefix
+
+    ## Writes the time, in `format` (`Time#strftime`'s).
+    def timestamp(on: Bool = true, format = nil)
+      @timestamp = on
+      @time_format = format if format != nil
+      self
+    end
+
+    ## Asks `clock` for the time instead of `Time.now()`, such as one that gives UTC.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_log"
+    ##
+    ## def utc() = Time.now().utc()
+    ## log = TerminalLog::Logger.new().timestamp(true, "%H:%M:%S %Z").clock(utc)
+    ## ```
+    def clock(clock)
+      @clock = clock
+      self
+    end
+
+    ## Writes where each message was logged: the function and line, or the file and line for code
+    ## outside functions. `format`, when given, takes the place and the line and returns the text.
+    def caller(on: Bool = true, format = nil)
+      @caller = on
+      @caller_format = format if format != nil
+      self
+    end
+
+    ## Names functions of yours that log for others: `caller` gives the place that called them.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_log"
+    ##
+    ## file = File.open("app.log", "w")
+    ## log = TerminalLog::Logger.new(file).caller().helper("say")
+    ## def say(log, text: String) = log.info(text)
+    ## def bake(log) = say(log, "Baking")
+    ## bake(log)
+    ## file.close()
+    ## File.read("app.log").split(":")[0]   # => "INFO  <bake"
+    ## ```
+    def helper(name: String)
+      @helpers = @helpers + [name]
+      self
+    end
+
+    ## `:text`, `:json` (an object a line) or `:logfmt`. Only text has colors.
+    def formatter(kind: Symbol)
+      raise ArgumentError.new("a formatter is :text, :json or :logfmt") unless [:text, :json, :logfmt].include?(kind)
+      @formatter = kind
+      self
+    end
+
+    def styles(styles: TerminalLog::Styles)
+      @styles = styles
+      self
+    end
+
+    ## The colors to use: a `TerminalPaint` profile, or nil to see what the output takes, which
+    ## for anything but a terminal is none.
+    def profile(profile)
+      @profile = profile
+      self
+    end
+
+    ## Writes to `output` from now on.
+    def output(output)
+      @output = output
+      self
+    end
+
+    ## A new logger like this one that adds `fields` to every message.
+    def with(fields: Hash) -> TerminalLog::Logger
+      made = TerminalLog::Logger.new(@output).level(@level).prefix(@prefix).timestamp(@timestamp, @time_format).clock(@clock)
+      made.caller(@caller, @caller_format).formatter(@formatter).styles(@styles).profile(@profile)
+      @helpers.each() do |name| made.helper(name) end
+      made.add_fields(@fields.merge(fields))
+    end
+
+    ## A new logger like this one with another prefix.
+    def with_prefix(text: String) -> TerminalLog::Logger = self.with({}).prefix(text)
+
+    def add_fields(fields: Hash)
+      @fields = fields
+      self
+    end
+
+    ## Logs `message` with `fields`. `error` for something that failed, `warn` for something that
+    ## may, `info` for what a person wants to know, `debug` for what a developer does.
+    def debug(message, fields: Hash = {}) = self.emit(:debug, message, fields)
+    def info(message, fields: Hash = {}) = self.emit(:info, message, fields)
+    def warn(message, fields: Hash = {}) = self.emit(:warn, message, fields)
+    def error(message, fields: Hash = {}) = self.emit(:error, message, fields)
+
+    ## Logs without a level, whatever the logger's.
+    def print(message, fields: Hash = {}) = self.emit(nil, message, fields)
+
+    ## Logs at any level, such as one of your own between the others.
+    def log(level, message, fields: Hash = {}) = self.emit(level, message, fields)
+
+    ## Logs at the fatal level and ends the program with status 1.
+    def fatal(message, fields: Hash = {})
+      self.emit(:fatal, message, fields)
+      exit(1)
+    end
+
+    ## Something to write plain text to that logs each line, for a library that wants an output:
+    ## at `level`, or at the level the line begins with (`DEBUG`, `INFO`, `WARN`, `ERROR` or
+    ## `ERR`), or else `:info`.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_log"
+    ##
+    ## file = File.open("app.log", "w")
+    ## out = TerminalLog::Logger.new(file).writer()
+    ## out.write("ERROR no such file\n")
+    ## file.close()
+    ## File.read("app.log")   # => "ERROR no such file\n"
+    ## ```
+    def writer(level = nil) -> TerminalLog::LineWriter = TerminalLog::LineWriter.new(self, level)
+
+    # Every logging method calls this directly, which `place` counts on.
+    def emit(level, message, fields: Hash)
+      rank = level == nil ? nil : TerminalLog.rank(level)
+      return nil if rank != nil && rank < @level
+      return nil if @level >= RANKS["off"]
+      head = {}
+      if @timestamp
+        now = @clock == nil ? Time.now() : @clock.call()
+        head["time"] = now.strftime(@time_format)
+      end
+      head["level"] = rank if rank != nil
+      head["caller"] = self.place() if @caller
+      head["prefix"] = @prefix if @prefix != ""
+      text = message == nil ? "" : TerminalLog.text_of(message)
+      head["msg"] = text if text != ""
+      line = self.line(head, @fields.merge(fields))
+      @output.write(line + "\n")
+      nil
+    end
+
+    # Where the message was logged. The first frames are this method, `emit` and the method that
+    # called it.
+    def place() -> String
+      frames = []
+      begin
+        raise RuntimeError.new("place")
+      rescue here: RuntimeError
+        frames = here.backtrace().drop(3)
+      end
+      frame = frames.find() do |each| !@helpers.include?(each.split(":")[0]) end
+      return "?" if frame == nil
+      parts = frame.split(":")
+      name = parts.take([parts.length() - 2, 1].max()).join(":")
+      number = parts[-2].to_i()
+      return @caller_format.call(name, number) if @caller_format != nil
+      "#{name.split("/")[-1]}:#{number}"
+    end
+
+    def line(head: Hash, fields: Hash) -> String
+      case @formatter
+      when :json then self.json_line(head, fields)
+      when :logfmt then self.logfmt_line(head, fields)
+      else
+        TerminalPaint.with_profile(self.colors()) do self.text_line(head, fields) end
+      end
+    end
+
+    # The color profile for the output.
+    def colors()
+      return @profile if @profile != nil
+      return TerminalPaint.detect_profile(:stderr) if @output == STDERR
+      return TerminalPaint.detect_profile(:stdout) if @output == STDOUT
+      :none
+    end
+
+    def json_line(head: Hash, fields: Hash) -> String
+      entry = {}
+      head.each() do |key, value| entry[key] = key == "level" ? TerminalLog.level_name(value) || value : value end
+      fields.each() do |key, value| entry[key.to_s()] = TerminalLog.json_of(value) end
+      JSON.stringify(entry)
+    end
+
+    def logfmt_line(head: Hash, fields: Hash) -> String
+      parts = []
+      head.each() do |key, value|
+        text = key == "level" ? (TerminalLog.level_name(value) || value).to_s() : value
+        parts.push("#{key}=#{self.quoted(text)}")
+      end
+      fields.each() do |key, value|
+        name = key.to_s().gsub(Regexp.new("[\\s=\"\\x00-\\x1f\\x7f]"), "")
+        parts.push("#{name}=#{value == nil ? "null" : self.quoted(TerminalLog.text_of(value))}") if name != ""
+      end
+      parts.join(" ")
+    end
+
+    # `text`, in quotes if a reader of key=value pairs needs them.
+    def quoted(text: String) -> String
+      return text unless text.match?(Regexp.new("[\\s=\"]")) || text.match?(TerminalLog.unprintable())
+      "\"" + TerminalLog.escape(text, true) + "\""
+    end
+
+    def text_line(head: Hash, fields: Hash) -> String
+      parts = []
+      parts.push(@styles.part("timestamp").render(head["time"])) if head.key?("time")
+      if head.key?("level")
+        label = @styles.for_level(head["level"])
+        parts.push(label.to_s()) if label != nil && label.to_s() != ""
+      end
+      parts.push(@styles.part("caller").render("<#{head["caller"]}>")) if head.key?("caller")
+      parts.push(@styles.part("prefix").render(head["prefix"] + ":")) if head.key?("prefix")
+      parts.push(@styles.part("message").render(head["msg"])) if head.key?("msg")
+      out = parts.join(" ")
+      equals = @styles.part("separator").render("=")
+      block = false
+      fields.each() do |key, value|
+        name = key.to_s()
+        next if name == ""
+        text = TerminalLog.text_of(value)
+        label = @styles.for_key(name).render(TerminalLog.escape(name)) + equals
+        style = @styles.for_value(name)
+        if text.include?("\n")
+          out = out + "\n  " + label + "\n" + self.block(text, style)
+        else
+          # After a block, the next field starts a line of its own.
+          out = out + (block ? "\n  " : (out == "" ? "" : " ")) + label
+          out = out + style.render(text == "" ? "\"\"" : self.quoted(text))
+        end
+        block = text.include?("\n")
+      end
+      out
+    end
+
+    # A value of several lines, under a bar.
+    def block(text: String, style: TerminalPaint::Style) -> String
+      bar = @styles.part("separator").render("  │ ")
+      text = text.slice(0, text.length() - 1) if text.end_with?("\n")
+      lines = text.split("\n", -1).map() do |line| bar + style.render(TerminalLog.escape(line)) end
+      lines.join("\n")
+    end
+  end
+
+  ## Logs the lines written to it; `Logger#writer` makes one.
+  class LineWriter
+    LEVELS = ["DEBUG", "INFO", "WARN", "ERROR", "ERR"]
+
+    def initialize(logger: TerminalLog::Logger, level = nil)
+      @logger = logger
+      @level = level
+      @rest = ""
+    end
+
+    ## Logs each whole line of `text`, and keeps the start of an unfinished one for the next
+    ## write.
+    def write(text: String) -> Int
+      lines = (@rest + text).split("\n", -1)
+      @rest = lines.pop()
+      lines.each() do |line| self.log_line(line) end
+      text.length()
+    end
+
+    ## Logs an unfinished line.
+    def flush()
+      self.log_line(@rest) if @rest != ""
+      @rest = ""
+      self
+    end
+
+    def log_line(line: String)
+      return @logger.log(@level, line) if @level != nil
+      found = LEVELS.find() do |name| line == name || line.match?(Regexp.new("^" + name + "[^A-Za-z]")) end
+      return @logger.log(:info, line) if found == nil
+      rest = line.slice(found.length(), line.length() - found.length())
+      rest = rest.slice(1, rest.length() - 1) if rest.start_with?(":")
+      @logger.log(found == "ERR" ? :error : found, rest.strip())
+    end
+  end
+end

@@ -1,0 +1,1 @@
+{"name": "terminal_cli", "version": "0.1.0", "summary": "Command-line programs with commands, flags, styled help and errors, shell completions and man pages", "license": "MIT", "d6": ">=2.5.0", "maintainers": [{"name": "Chad 'Matrix9180' Ingram", "contact": "https://github.com/diamond-language/legbracelet"}], "dependencies": {"terminal_paint": "^0.2.1"}}

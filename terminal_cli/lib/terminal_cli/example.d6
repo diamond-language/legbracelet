@@ -1,0 +1,92 @@
+module TerminalCli
+  # Colors the lines of a command's examples the way a shell would read them.
+  class Example
+    OPERATORS = ["|", "||", "&", "&&", ";", "\\", "-"]
+
+    def initialize(command: TerminalCli::Command, theme: TerminalCli::Theme)
+      @root = command.root()
+      @theme = theme
+    end
+
+    def paint(part: String, text: String) -> String = @theme.style(part, true).render(text)
+
+    def lines(text: String) -> Array
+      lines = text.split("\n", -1).map() do |line| line.strip() end
+      lines = lines.drop(1) while !lines.empty?() && lines[0] == ""
+      lines.pop() while !lines.empty?() && lines[-1] == ""
+      # A line after one that ends in \ or | carries on from it.
+      follows = false
+      lines.map() do |line|
+        painted = (follows ? self.paint("dimmed", "  ") : "") + self.line(line)
+        follows = line.end_with?("\\") || line.end_with?("|")
+        painted
+      end
+    end
+
+    # The words of a line; quoted text is part of the word it's in.
+    def words(line: String) -> Array
+      words = []
+      word = ""
+      quote = ""
+      line.chars().each() do |char|
+        if quote == "" && char == " "
+          words.push(word) if word != ""
+          word = ""
+        else
+          word = word + char
+          if quote != ""
+            quote = "" if char == quote
+          elsif char == "\"" || char == "'"
+            quote = char
+          end
+        end
+      end
+      words.push(word) if word != ""
+      words
+    end
+
+    def line(line: String) -> String
+      return self.paint("comment", line) if line.start_with?("#")
+      # The command the words have reached: nil until the program's name.
+      command = nil
+      redirected = false
+      parts = self.words(line).map() do |word|
+        if redirected
+          redirected = false
+          next self.paint("dimmed", word)
+        end
+        if OPERATORS.include?(word)
+          command = nil
+          next self.paint("dimmed", word)
+        end
+        if word.match?(Regexp.new("^[0-9&]*[<>]"))
+          redirected = word.match?(Regexp.new("[<>]$"))
+          next self.paint("dimmed", word)
+        end
+        if command == nil && word == @root.name()
+          command = @root
+          next self.paint("program", word)
+        end
+        below = command == nil ? nil : command.child(word)
+        if below != nil
+          command = below
+          next self.paint("command", word)
+        end
+        self.word(word)
+      end
+      parts.join(self.paint("dimmed", " "))
+    end
+
+    def word(word: String) -> String
+      return self.paint("string", word) if word.start_with?("\"") || word.start_with?("'")
+      at = word.index("=")
+      if at != nil && word.match?(Regexp.new("^(-|[A-Z_]+=)"))
+        value = word.slice(at + 1, word.length() - at - 1)
+        quoted = value.start_with?("\"") || value.start_with?("'")
+        painted = value == "" ? "" : self.paint(quoted ? "string" : "argument", value)
+        return self.paint("flag", word.slice(0, at + 1)) + painted
+      end
+      self.paint(word.start_with?("-") ? "flag" : "argument", word)
+    end
+  end
+end
