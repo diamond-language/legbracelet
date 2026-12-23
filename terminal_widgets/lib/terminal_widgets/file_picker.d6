@@ -48,11 +48,13 @@ module TerminalWidgets
       @hidden = false
       @extensions = []
       @directories_only = false
+      @pick_directories = false
       @chosen = nil
       @error = nil
       @cursor_style = TerminalPaint::Style.new().bold()
       @directory_style = TerminalPaint::Style.new().foreground("#5fafff")
       @size_style = TerminalPaint::Style.new().faint()
+      @file_style = TerminalPaint::Style.new()
       @show_size = true
       @show_permissions = false
       @auto_height = false
@@ -78,6 +80,13 @@ module TerminalWidgets
     ## The picked file's path, or nil before one is picked.
     def chosen() = @chosen
 
+    ## Like `chosen`, and forgets it, so the picker can be used again.
+    def take_chosen()
+      path = @chosen
+      @chosen = nil
+      path
+    end
+
     ## Why the directory couldn't be read, or nil.
     def error() = @error
 
@@ -97,6 +106,21 @@ module TerminalWidgets
       @directories_only = on
       @open = TerminalWidgets::Binding.new(on ? ["enter"] : ["enter", "right", "l"], "enter", on ? "pick" : "open")
       self.load()
+      self
+    end
+
+    ## Lets enter pick a directory as well as a file; right (`l`) opens it.
+    def pick_directories(on: Bool = true)
+      @pick_directories = on
+      self
+    end
+
+    ## How the row under the cursor, directories, files, and sizes and permissions look.
+    def styles(cursor: TerminalPaint::Style, directory: TerminalPaint::Style, file: TerminalPaint::Style, details: TerminalPaint::Style)
+      @cursor_style = cursor
+      @directory_style = directory
+      @file_style = file
+      @size_style = details
       self
     end
 
@@ -236,7 +260,7 @@ module TerminalWidgets
         return true if @entries.empty?()
         name, directory, size, mode = @entries[@cursor]
         path = File.join(@directory, name)
-        if directory && !(@directories_only && key == "enter")
+        if directory && !((@directories_only || @pick_directories) && key == "enter")
           self.go(path)
         else
           @chosen = path
@@ -277,8 +301,7 @@ module TerminalWidgets
         end.join(" ")
         room = [@width - right.length() - 1, 1].max()
         text = TerminalWidgets.ellipsize(label, room)
-        text = directory ? @directory_style.render(text) : text
-        text = chosen ? @cursor_style.render(text) : text
+        text = chosen ? @cursor_style.render(text) : (directory ? @directory_style.render(text) : @file_style.render(text))
         lines.push(text + " " + @size_style.render(right.rjust(@width - room - 1)))
       end
       lines = lines.take(@height)

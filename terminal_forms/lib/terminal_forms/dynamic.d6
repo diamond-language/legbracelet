@@ -1,0 +1,108 @@
+# Works a dynamic value out on another thread, for TerminalForms::Dynamic.
+def terminal_forms_evaluate(callable, args: Array, id: Int, name: String, key: String)
+  begin
+    TerminalForms::DynamicMsg.new(id, name, key, callable.call(*args), nil)
+  rescue problem
+    TerminalForms::DynamicMsg.new(id, name, key, nil, problem)
+  end
+end
+
+module TerminalForms
+  ## A value worked out in the background for field `id`. The form handles it: a program that
+  ## holds a form only has to pass its messages on.
+  class DynamicMsg
+    attr id: Int
+    attr name: String
+    attr key: String
+    attr value
+    attr problem
+
+    def initialize(id: Int, name: String, key: String, value, problem)
+      @id = id
+      @name = name
+      @key = key
+      @value = value
+      @problem = problem
+    end
+  end
+
+  # A part of a field that may follow other fields: a fixed value, or a callable of the watched
+  # fields' values, called again when one of them changes. Results are kept, so going back to
+  # an earlier answer doesn't work them out again.
+  class Dynamic
+    def initialize(value)
+      @value = value
+      @callable = nil
+      @fields = []
+      @background = false
+      @cache = {}
+      @key = nil
+      @since = nil
+      @changed = false
+    end
+
+    def value() = @value
+    def follows?() -> Bool = @callable != nil
+
+    def set(value)
+      @value = value
+      @callable = nil
+      @since = nil
+    end
+
+    def follow(fields: Array, callable, background: Bool)
+      raise ArgumentError.new("give a callable or a block") if callable == nil
+      @fields = fields
+      @callable = callable
+      @background = background
+      @cache = {}
+      @key = nil
+    end
+
+    ## Seconds the value has been on its way, or nil when it's here.
+    def waiting() = @since == nil ? nil : Time.monotonic() - @since
+
+    ## Whether the value was replaced since this was last asked.
+    def take_change() -> Bool
+      changed = @changed
+      @changed = false
+      changed
+    end
+
+    # Works the value out again if a watched field changed. Returns a command when that happens
+    # on another thread, unless `now`.
+    def refresh(id: Int, name: String, now: Bool = false)
+      return nil if @callable == nil
+      args = @fields.map() do |field| field.value() end
+      key = args.inspect()
+      return nil if key == @key && !(now && @since != nil)
+      @key = key
+      if @cache.key?(key)
+        self.store(key, @cache[key])
+      elsif @background && !now
+        @since = Time.monotonic()
+        return TerminalProgram.perform(terminal_forms_evaluate, [@callable, args, id, name, key])
+      else
+        self.store(key, @callable.call(*args))
+      end
+      nil
+    end
+
+    # A value from another thread. One for an answer that has changed since is only kept.
+    def receive(msg: TerminalForms::DynamicMsg)
+      raise msg.problem() if msg.problem() != nil
+      if msg.key() == @key
+        self.store(msg.key(), msg.value())
+      else
+        @cache[msg.key()] = msg.value()
+      end
+    end
+
+    def store(key: String, value)
+      @cache[key] = value
+      @value = value
+      @since = nil
+      @changed = true
+    end
+  end
+end

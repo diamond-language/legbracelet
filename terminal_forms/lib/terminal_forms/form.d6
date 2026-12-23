@@ -1,0 +1,366 @@
+module TerminalForms
+  ## Groups of fields, asked a page at a time. `run()` asks on the terminal and returns true
+  ## when the form was completed. As a `terminal_program` model it can be part of a program:
+  ## call its `init`, pass every message to its `update`, draw its `view`, run the commands
+  ## it returns, and watch `state()`.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## class Order
+  ##   def initialize()
+  ##     @form = TerminalForms::Form.new([TerminalForms::Group.new([
+  ##       TerminalForms::Select.new("burger").options(["Classic", "Chicken"])
+  ##     ])])
+  ##   end
+  ##
+  ##   def init() = @form.init()
+  ##
+  ##   def update(msg)
+  ##     cmd = @form.update(msg)
+  ##     @form.state() == :normal ? cmd : TerminalProgram.quit()
+  ##   end
+  ##
+  ##   def view() = @form.state() == :completed ? "One #{@form.get("burger")}!" : @form.view()
+  ## end
+  ##
+  ## screen = TerminalProgram::Recorder.new()
+  ## order = TerminalProgram::Program.new(Order.new(), {"input": "j\r", "output": screen}).run()
+  ## order.view()   # => "One Chicken!"
+  ## ```
+  class Form
+    def initialize(groups: Array)
+      @groups = groups
+      @id = TerminalForms.next_id()
+      @index = 0
+      @state = :normal
+      @layout = TerminalForms::PageLayout.new()
+      @theme = nil
+      @quit = TerminalForms::KeyMap.new().binding("form", "quit")
+      @width = 0
+      @height = 0
+      @window = [80, 0]
+      @tallest = 0
+      @timeout = 0
+      @accessible = ENV["TERM"] == "dumb"
+      @submit_command = nil
+      @cancel_command = nil
+      @beat = 0
+      self.resize()
+    end
+
+    def groups() -> Array = @groups
+
+    ## `:normal` while it's being filled in, then `:completed`, `:aborted` (Ctrl-C) or
+    ## `:timed_out`.
+    def state() -> Symbol = @state
+
+    def theme(theme: TerminalForms::Theme)
+      @theme = theme
+      @groups.each() do |group| group.inherit(theme, nil) end
+      self
+    end
+
+    def key_map(map: TerminalForms::KeyMap)
+      @quit = map.binding("form", "quit")
+      @groups.each() do |group| group.inherit(nil, map) end
+      self
+    end
+
+    ## How the groups are laid out: `TerminalForms.pages()`, one at a time, unless changed to
+    ## `stack()`, `columns(n)`, `grid(rows, columns)` or your own.
+    def layout(layout: TerminalForms::PageLayout)
+      @layout = layout
+      self.resize()
+      self
+    end
+
+    ## The columns the form takes: the window's unless changed.
+    def width(n: Int)
+      @width = n
+      self.resize()
+      self
+    end
+
+    ## The lines a page takes. Unless changed, that's what the tallest needs, as far as the
+    ## window has them.
+    def height(n: Int)
+      @height = n
+      self
+    end
+
+    ## Whether the keys show under the fields (yes unless changed).
+    def show_help(on: Bool = true)
+      @groups.each() do |group| group.show_help(on) end
+      self
+    end
+
+    ## Whether errors show under the fields (yes unless changed).
+    def show_errors(on: Bool = true)
+      @groups.each() do |group| group.show_errors(on) end
+      self
+    end
+
+    ## Asks a line at a time instead of drawing, which suits screen readers. It's on by itself
+    ## when `TERM` is `dumb`.
+    def accessible(on: Bool = true)
+      @accessible = on
+      self
+    end
+
+    ## Gives up after `seconds`; `state()` is `:timed_out` then.
+    def timeout(seconds)
+      @timeout = seconds
+      self
+    end
+
+    ## Commands for a program that holds the form to run when it's completed, and when it's
+    ## aborted or timed out.
+    def on_submit(cmd: TerminalProgram::Cmd)
+      @submit_command = cmd
+      self
+    end
+
+    def on_cancel(cmd: TerminalProgram::Cmd)
+      @cancel_command = cmd
+      self
+    end
+
+    ## Every field, in order.
+    def fields() -> Array = @groups.flat_map() do |group| group.fields() end
+
+    ## The answer of the field with `key`, or nil when there's no such field.
+    def get(key: String)
+      field = self.fields().find() do |each| each.key() == key end
+      field == nil ? nil : field.value()
+    end
+
+    def [](key: String) = self.get(key)
+
+    ## The answers by key. Fields without a key, and those of hidden groups, are left out.
+    def values() -> Hash
+      answers = {}
+      self.shown_groups().each() do |group|
+        group.fields().each() do |field| answers[field.key()] = field.value() unless field.key() == "" end
+      end
+      answers
+    end
+
+    def shown_groups() -> Array = @groups.reject() do |group| group.hidden?() end
+
+    ## The group with the cursor.
+    def current_group() -> TerminalForms::Group = @groups[@index]
+
+    ## The field with the cursor, or nil in a form with nothing to ask.
+    def focused_field() = self.shown_groups().empty?() ? nil : self.current_group().current()
+
+    ## The current group's errors.
+    def errors() -> Array = @groups.empty?() ? [] : self.current_group().errors()
+
+    ## The bindings that apply now, for a program that draws its own help.
+    def key_binds() -> Array
+      field = self.focused_field()
+      field == nil ? [] : field.key_binds()
+    end
+
+    def total_width() -> Int = @width > 0 ? @width : @window[0]
+
+    def resize()
+      base = @theme == nil ? 0 : @theme.style("form", "base").horizontal_frame()
+      each = @layout.group_width([self.total_width() - base, 1].max())
+      @groups.each() do |group| group.width(each) end
+      @tallest = 0
+    end
+
+    ## Starts the form: the first group to show gets the cursor.
+    def init()
+      first = @groups.index() do |group| !group.hidden?() end
+      return self.finish(:completed) if first == nil
+      @index = first
+      cmds = [self.refresh(), self.current_group().enter(), self.beat()]
+      cmds.push(TerminalProgram.tick(@timeout, {"terminal_forms" => @id, "timeout" => true})) if @timeout > 0
+      TerminalProgram.batch(cmds)
+    end
+
+    # The next turn of the text cursor's blinking.
+    def beat() -> TerminalProgram::Cmd
+      @beat += 1
+      TerminalProgram.tick(0.53, {"terminal_forms" => @id, "beat" => @beat})
+    end
+
+    # Ends the form.
+    def finish(state: Symbol)
+      @state = state
+      state == :completed ? @submit_command : @cancel_command
+    end
+
+    ## Gives the form up, as Ctrl-C does. Returns the `on_cancel` command.
+    def abort() = @state == :normal ? self.finish(:aborted) : nil
+
+    # Works out what depends on earlier answers, on the page in sight: titles, options, which
+    # fields are first and last.
+    def refresh()
+      page = self.page()
+      cmds = page.flat_map() do |group|
+        group.fields().map() do |field| field.refresh() end
+      end
+      shown = self.shown_groups()
+      return TerminalProgram.batch(cmds) if shown.empty?()
+      group = self.current_group()
+      stops = group.stops()
+      stops.each() do |index|
+        first = group == shown[0] && index == stops[0]
+        last = group == shown[-1] && index == stops[-1]
+        group.fields()[index].place(first, last)
+      end
+      TerminalProgram.batch(cmds)
+    end
+
+    # The groups in sight.
+    def page() -> Array
+      current = self.current_group()
+      found = @layout.pages(self.shown_groups()).find() do |groups| groups.include?(current) end
+      found == nil ? [current] : found
+    end
+
+    ## Handles a message. Returns a command, or nil.
+    def update(msg)
+      return nil if @state != :normal || @groups.empty?()
+      if msg.is_a?(TerminalProgram::WindowSizeMsg)
+        @window = [msg.width(), msg.height()]
+        self.resize()
+        return nil
+      end
+      if msg.is_a?(TerminalProgram::KeyMsg) || msg.is_a?(TerminalProgram::PasteMsg)
+        return self.finish(:aborted) if msg.is_a?(TerminalProgram::KeyMsg) && @quit.match?(msg.key())
+        return self.deliver(msg)
+      end
+      if msg.is_a?(TerminalProgram::TickMsg) && msg.tag().is_a?(Hash) && msg.tag()["terminal_forms"] == @id
+        return self.finish(:timed_out) if msg.tag()["timeout"] == true
+        return nil unless msg.tag()["beat"] == @beat
+        self.show_time()
+        return self.beat()
+      end
+      cmds = self.fields().map() do |field| field.update(msg) end
+      cmds.push(self.refresh()) if msg.is_a?(TerminalForms::DynamicMsg)
+      TerminalProgram.batch(cmds)
+    end
+
+    # Tells the text cursor the time, for its blinking.
+    def show_time()
+      caret = self.current_group().current().caret()
+      caret.at(Time.monotonic()) if caret != nil
+    end
+
+    # A key or paste for the field with the cursor, and where it goes from there.
+    def deliver(msg)
+      self.show_time()
+      field = self.current_group().current()
+      cmds = [field.update(msg)]
+      cmds.push(self.refresh())
+      move = field.take_move()
+      cmds.push(self.move(move)) if move != nil
+      TerminalProgram.batch(cmds)
+    end
+
+    ## Moves on or back, as the keys do: the next field, or the next group after a group's last,
+    ## or the end of the form after the last. Each returns a command, or nil.
+    def next_field() = self.move(:next)
+    def previous_field() = self.move(:previous)
+
+    ## Goes to the next group, or completes the form after the last, unless the current one has
+    ## errors.
+    def next_group()
+      return nil unless @state == :normal
+      self.current_group().current().blur()
+      self.leave_group(1)
+    end
+
+    ## Goes back a group.
+    def previous_group()
+      return nil unless @state == :normal
+      self.current_group().current().blur()
+      self.leave_group(-1)
+    end
+
+    def move(direction: Symbol)
+      return nil unless @state == :normal
+      by = direction == :next ? 1 : -1
+      group = self.current_group()
+      group.current().blur()
+      return self.leave_group(by) unless group.advance(by)
+      TerminalProgram.batch([group.current().focus(), self.refresh(), self.beat()])
+    end
+
+    # From the current group to the shown one after or before it.
+    def leave_group(by: Int)
+      group = self.current_group()
+      if by > 0 && group.seek_error()
+        return TerminalProgram.batch([group.current().focus(), self.refresh(), self.beat()])
+      end
+      index = @index + by
+      index += by while index >= 0 && index < @groups.length() && @groups[index].hidden?()
+      return self.finish(:completed) if index >= @groups.length()
+      @index = index if index >= 0
+      TerminalProgram.batch([self.refresh(), self.current_group().enter(), self.beat()])
+    end
+
+    ## The form as drawn: `""` once it's over.
+    def view() -> String
+      return "" if @state != :normal || self.shown_groups().empty?()
+      most = @height > 0 ? @height : @window[1]
+      if @tallest == 0
+        self.shown_groups().each() do |group| @tallest = [@tallest, TerminalPaint.height(group.view())].max() end
+      end
+      # Pages are as tall as the tallest, so the help doesn't jump.
+      least = @height > 0 ? @height : (@window[1] > 0 ? [@tallest, @window[1]].min() : @tallest)
+      text = @layout.view(self, self.page(), least, most)
+      @tallest = [@tallest, TerminalPaint.height(text)].max()
+      @theme == nil ? text : @theme.style("form", "base").render(text)
+    end
+
+    ## Asks the form on the terminal. Returns true when it was completed; `state()` tells an
+    ## aborted form from one that timed out. `options` are `TerminalProgram::Program`'s. The
+    ## form draws on standard error when standard output isn't a terminal, so a script can
+    ## capture what the program prints.
+    def run(options: Hash = {}) -> Bool
+      return self.run_accessible(options) if @accessible
+      output = IO.tty?(:stdout) || !IO.tty?(:stderr) ? STDOUT : STDERR
+      submit = @submit_command
+      cancel = @cancel_command
+      @submit_command = TerminalProgram.quit()
+      @cancel_command = TerminalProgram.quit()
+      begin
+        TerminalProgram::Program.new(self, {"output": output}.merge(options)).run()
+      ensure
+        @submit_command = submit
+        @cancel_command = cancel
+      end
+      # A signal ends the program without telling the form.
+      @state = :aborted if @state == :normal
+      @state == :completed
+    end
+
+    def run_accessible(options: Hash) -> Bool
+      raise ArgumentError.new("the accessible mode can't time out") if @timeout > 0
+      input = options["input"]
+      input = STDIN if input == nil || input == :tty
+      prompter = TerminalForms::Prompter.new(input, options["output"] || STDOUT)
+      @groups.each() do |group|
+        next if group.hidden?()
+        header = group.header()
+        prompter.say(header + "\n") if header != ""
+        group.fields().each() do |field|
+          field.refresh(true)
+          unless field.ask(prompter)
+            @state = :aborted
+            return false
+          end
+          prompter.say()
+        end
+      end
+      @state = :completed
+      true
+    end
+  end
+end

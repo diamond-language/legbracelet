@@ -1,0 +1,55 @@
+module TerminalForms
+  ## Text between the questions: a title, and a description that can use `*bold*`, `_italic_` and
+  ## `` `code` ``. The form passes over a note, unless it has a button (`next_button`) or is
+  ## alone on its page; there, any key goes on.
+  class Note < TerminalForms::Field
+    def initialize(key: String = "")
+      super(key)
+      @button = false
+      @label = "Next"
+      @stop = false
+    end
+
+    def key_set() -> String = "note"
+
+    ## Draws a button with `label` and stops at the note until it's pressed.
+    def next_button(on: Bool = true, label: String = "Next")
+      @button = on
+      @label = label
+      self
+    end
+
+    def skip?() -> Bool = !@button && !@stop
+
+    def stop_here()
+      @stop = true
+    end
+
+    def press(key: String)
+      self.go(@keys["previous"].match?(key) ? :previous : :next)
+      nil
+    end
+
+    def frame() -> TerminalPaint::Style = self.style("card")
+
+    def heading() -> String
+      title = self.title_text()
+      title == "" ? "" : TerminalForms.wrapped(self.style("note_title"), title, self.inner_width())
+    end
+
+    def body(width: Int) -> String
+      parts = []
+      description = self.description_text()
+      parts.push(TerminalPaint.wrap(TerminalForms.markup(description), width).join("\n")) if description != ""
+      parts.push(self.style("next_button").render(@label)) if @button
+      body = parts.join("\n\n")
+      self.title_text() == "" || body == "" ? body : "\n" + body
+    end
+
+    def ask(prompter: TerminalForms::Prompter) -> Bool
+      prompter.say(self.style("title").render(self.title_text())) if self.title_text() != ""
+      prompter.say(TerminalForms.markup(self.description_text())) if self.description_text() != ""
+      true
+    end
+  end
+end

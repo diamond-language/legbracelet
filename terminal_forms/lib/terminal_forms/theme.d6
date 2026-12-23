@@ -1,0 +1,209 @@
+module TerminalForms
+  ## The styles a form draws with. `Theme.charm()` (the default), `dracula()`, `catppuccin()`,
+  ## `base16()` and `base()` are ready made, and `with` changes one into your own. Their colors
+  ## follow the terminal's light or dark background.
+  ##
+  ## Styles come in sections. `"focused"` and `"blurred"` are for the field with the cursor and
+  ## the others, and have `base` (the frame around a field), `title`, `description`,
+  ## `error_indicator`, `error_message`, `selector`, `option`, `next_indicator`,
+  ## `previous_indicator`, `directory`, `file`, `multi_selector`, `selected_option`,
+  ## `selected_prefix`, `unselected_option`, `unselected_prefix`, `cursor`, `placeholder`,
+  ## `prompt`, `text`, `focused_button`, `blurred_button`, `card` (the frame around a note),
+  ## `note_title` and `next_button`. `"form"` has `base`; `"group"` has `base`, `title` and
+  ## `description`; `"help"` has `key`, `description` and `separator`.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## arrow = TerminalPaint::Style.new().set_string("→ ")
+  ## mine = TerminalForms::Theme.dracula().with("focused", {"selector": arrow})
+  ## mine.style("focused", "selector").value()   # => "→ "
+  ## ```
+  class Theme
+    # The ready-made themes, each built once.
+    MADE = {}
+
+    def initialize(sections: Hash, separator: String = "\n\n")
+      @sections = sections
+      @separator = separator
+    end
+
+    ## The style `name` of `section`.
+    def style(section: String, name: String) -> TerminalPaint::Style
+      found = (@sections[section] || {})[name]
+      raise ArgumentError.new("no style #{section} #{name}") if found == nil
+      found
+    end
+
+    ## A copy with some of the styles of `section` replaced.
+    def with(section: String, changes: Hash) -> TerminalForms::Theme
+      old = @sections[section]
+      raise ArgumentError.new("no section #{section}") if old == nil
+      changes.keys().each() do |name| self.style(section, name) end
+      TerminalForms::Theme.new(@sections.merge({section => old.merge(changes)}), @separator)
+    end
+
+    ## A copy that draws `text` between fields: `"\n\n"`, one empty line, unless changed.
+    def separate_with(text: String) -> TerminalForms::Theme = TerminalForms::Theme.new(@sections, text)
+
+    def separator() -> String = @separator
+
+    # Builds a theme once and keeps it.
+    def self.once(name: String, build) -> TerminalForms::Theme
+      MADE[name] = build.call() unless MADE.key?(name)
+      MADE[name]
+    end
+
+    ## No colors but the buttons': the base of the other themes.
+    def self.base() -> TerminalForms::Theme
+      def build()
+        plain = TerminalPaint::Style.new()
+        button = plain.padding(0, 2).margin_right(1)
+        frame = plain.border(TerminalPaint::Border.thick(), false, false, false, true).padding_left(1)
+        names = ["title", "description", "option", "directory", "file", "selected_option", "unselected_option",
+                 "prompt", "text", "note_title"]
+        focused = {}
+        names.each() do |name| focused[name] = plain end
+        focused = focused.merge({
+          "base": frame,
+          "card": frame,
+          "error_indicator": plain.set_string(" *"),
+          "error_message": plain.set_string("*"),
+          "selector": plain.set_string("> "),
+          "next_indicator": plain.set_string(" →"),
+          "previous_indicator": plain.set_string("← "),
+          "multi_selector": plain.set_string("> "),
+          "selected_prefix": plain.set_string("[•] "),
+          "unselected_prefix": plain.set_string("[ ] "),
+          "cursor": plain.reverse(),
+          "placeholder": plain.foreground(8),
+          "focused_button": button.foreground(0).background(7),
+          "blurred_button": button.foreground(7).background(0),
+          "next_button": button.foreground(0).background(7)
+        })
+        help = {
+          "key": plain.foreground(TerminalPaint.adaptive("#909090", "#626262")),
+          "description": plain.foreground(TerminalPaint.adaptive("#b2b2b2", "#4a4a4a")),
+          "separator": plain.foreground(TerminalPaint.adaptive("#dddada", "#3c3c3c"))
+        }
+        TerminalForms::Theme.finish(focused, help)
+      end
+      TerminalForms::Theme.once("base", build)
+    end
+
+    # A theme from its focused styles: blurred fields look the same but for a hidden frame and
+    # selector, and groups have the fields' titles.
+    def self.finish(focused: Hash, help: Hash) -> TerminalForms::Theme
+      plain = TerminalPaint::Style.new()
+      hidden = focused["base"].border(TerminalPaint::Border.hidden(), false, false, false, true)
+      blurred = focused.merge({
+        "base": hidden,
+        "card": hidden,
+        "multi_selector": plain.set_string("  "),
+        "next_indicator": plain,
+        "previous_indicator": plain
+      })
+      group = {"base": plain, "title": focused["title"], "description": focused["description"]}
+      TerminalForms::Theme.new({"form": {"base": plain}, "group": group, "focused": focused, "blurred": blurred, "help": help})
+    end
+
+    # The base theme with `colors` (a Hash of names to colors) in the places themes color.
+    # `changes` replaces whole styles after that.
+    def self.colored(colors: Hash, changes: Hash = {}) -> TerminalForms::Theme
+      base = TerminalForms::Theme.base()
+      places = {
+        "title": "title", "note_title": "title", "directory": "title", "description": "muted",
+        "error_indicator": "error", "error_message": "error", "selector": "accent", "next_indicator": "accent",
+        "previous_indicator": "accent", "multi_selector": "accent", "prompt": "accent", "option": "text",
+        "unselected_option": "text", "file": "text", "selected_option": "chosen", "selected_prefix": "chosen",
+        "unselected_prefix": "muted", "placeholder": "placeholder", "cursor": "cursor"
+      }
+      focused = {}
+      base.names("focused").each() do |name|
+        style = base.style("focused", name)
+        focused[name] = places.key?(name) ? style.foreground(colors[places[name]]) : style
+      end
+      frame = focused["base"].border_foreground(colors["frame"])
+      button = focused["focused_button"].foreground(colors["button_text"]).background(colors["button"])
+      focused = focused.merge({
+        "base": frame,
+        "card": frame,
+        "focused_button": button,
+        "next_button": button,
+        "blurred_button": focused["blurred_button"].foreground(colors["text"]).background(colors["button_off"])
+      })
+      TerminalForms::Theme.finish(focused.merge(changes), base.section("help"))
+    end
+
+    def section(name: String) -> Hash = @sections[name]
+    def names(section: String) -> Array = @sections[section].keys()
+
+    ## Charm's indigo, fuchsia and green: the default.
+    def self.charm() -> TerminalForms::Theme
+      def build()
+        indigo = TerminalPaint.adaptive("#5a56e0", "#7571f9")
+        muted = TerminalPaint.adaptive(240, 243)
+        plain = TerminalPaint::Style.new()
+        colors = {
+          "frame": 238, "title": indigo, "muted": muted, "error": TerminalPaint.adaptive("#ff4672", "#ed567a"),
+          "accent": "#f780e2", "text": TerminalPaint.adaptive(235, 252), "chosen": TerminalPaint.adaptive("#02ba84", "#02bf87"),
+          "placeholder": TerminalPaint.adaptive(248, 238), "cursor": TerminalPaint.adaptive("#02ba84", "#02bf87"),
+          "button_text": "#fffdf5", "button": "#f780e2", "button_off": TerminalPaint.adaptive(252, 237)
+        }
+        prefix = plain.foreground(TerminalPaint.adaptive("#02cf92", "#02a877")).set_string("✓ ")
+        TerminalForms::Theme.colored(colors, {
+          "title": plain.foreground(indigo).bold(),
+          "note_title": plain.foreground(indigo).bold(),
+          "selected_prefix": prefix,
+          "unselected_prefix": plain.foreground(muted).set_string("• ")
+        })
+      end
+      TerminalForms::Theme.once("charm", build)
+    end
+
+    ## The Dracula colors.
+    def self.dracula() -> TerminalForms::Theme
+      def build()
+        TerminalForms::Theme.colored({
+          "frame": "#44475a", "title": "#bd93f9", "muted": "#6272a4", "error": "#ff5555", "accent": "#f1fa8c",
+          "text": "#f8f8f2", "chosen": "#50fa7b", "placeholder": "#6272a4", "cursor": "#f1fa8c",
+          "button_text": "#f1fa8c", "button": "#bd93f9", "button_off": "#282a36"
+        })
+      end
+      TerminalForms::Theme.once("dracula", build)
+    end
+
+    ## The terminal's own sixteen colors.
+    def self.base16() -> TerminalForms::Theme
+      def build()
+        TerminalForms::Theme.colored({
+          "frame": 8, "title": 6, "muted": 8, "error": 9, "accent": 3, "text": 7, "chosen": 2, "placeholder": 8,
+          "cursor": 5, "button_text": 7, "button": 5, "button_off": 0
+        })
+      end
+      TerminalForms::Theme.once("base16", build)
+    end
+
+    ## The Catppuccin colors: Latte on a light background, Mocha on a dark one.
+    def self.catppuccin() -> TerminalForms::Theme
+      def build()
+        pink = TerminalPaint.adaptive("#ea76cb", "#f5c2e7")
+        base = TerminalPaint.adaptive("#eff1f5", "#1e1e2e")
+        subtext = TerminalPaint.adaptive("#6c6f85", "#a6adc8")
+        overlay = TerminalPaint.adaptive("#8c8fa1", "#7f849c")
+        theme = TerminalForms::Theme.colored({
+          "frame": TerminalPaint.adaptive("#5c5f77", "#bac2de"), "title": TerminalPaint.adaptive("#8839ef", "#cba6f7"),
+          "muted": subtext, "error": TerminalPaint.adaptive("#d20f39", "#f38ba8"), "accent": pink,
+          "text": TerminalPaint.adaptive("#4c4f69", "#cdd6f4"), "chosen": TerminalPaint.adaptive("#40a02b", "#a6e3a1"),
+          "placeholder": TerminalPaint.adaptive("#9ca0b0", "#6c7086"), "cursor": TerminalPaint.adaptive("#dc8a78", "#f5e0dc"),
+          "button_text": base, "button": pink, "button_off": base
+        })
+        plain = TerminalPaint::Style.new()
+        theme.with("help", {
+          "key": plain.foreground(subtext), "description": plain.foreground(overlay), "separator": plain.foreground(subtext)
+        })
+      end
+      TerminalForms::Theme.once("catppuccin", build)
+    end
+  end
+end

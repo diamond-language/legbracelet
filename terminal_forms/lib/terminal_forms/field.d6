@@ -1,0 +1,305 @@
+module TerminalForms
+  ## What every field has: a key, a title, a description, validation, a theme and keys. Make an
+  ## `Input`, `Text`, `Select`, `MultiSelect`, `Confirm`, `Note` or `FileField`, or subclass
+  ## this for your own: give it `value()`, `press(key)`, `body(width)`, `ask(prompter)` and
+  ## `key_set()`.
+  ##
+  ## Setters return the field, so they chain. `title` and `description` fix the text, and
+  ## `title_from` and `description_from` make it follow other fields:
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## country = TerminalForms::Select.new("country").options(["Canada", "Mexico"])
+  ## region = TerminalForms::Input.new("region").title_from([country]) do |name|
+  ##   name == "Canada" ? "Province?" : "State?"
+  ## end
+  ## region.refresh()
+  ## region.title_text()   # => "Province?"
+  ## ```
+  class Field
+    def initialize(key: String = "")
+      @key = key
+      @id = TerminalForms.next_id()
+      @dynamics = {"title" => TerminalForms::Dynamic.new(""), "description" => TerminalForms::Dynamic.new("")}
+      @validator = nil
+      @error = nil
+      @focused = false
+      @theme = nil
+      @form_theme = nil
+      @keys = TerminalForms::KeyMap.new().copy(self.key_set())
+      @own_keys = false
+      @width = 80
+      @height = 0
+      @room = 0
+      @move = nil
+    end
+
+    ## The name its answer goes by in the form.
+    def key() -> String = @key
+    def id() -> Int = @id
+    def focused?() -> Bool = @focused
+
+    ## The answer so far.
+    def value() = nil
+
+    # The KeyMap set this field uses.
+    def key_set() -> String = "note"
+
+    def title(text: String)
+      @dynamics["title"].set(text)
+      self
+    end
+
+    def description(text: String)
+      @dynamics["description"].set(text)
+      self
+    end
+
+    ## Works the title out with `callable`, or the block, from the values of `fields`, again
+    ## each time one of them changes. With `background` true, a slow callable runs on another
+    ## thread; it's copied there, so it must not capture local variables.
+    def title_from(fields: Array, callable = nil, background: Bool = false, &block)
+      @dynamics["title"].follow(fields, callable == nil ? block : callable, background)
+      self
+    end
+
+    ## Like `title_from`, for the description.
+    def description_from(fields: Array, callable = nil, background: Bool = false, &block)
+      @dynamics["description"].follow(fields, callable == nil ? block : callable, background)
+      self
+    end
+
+    def title_text() -> String = @dynamics["title"].value()
+    def description_text() -> String = @dynamics["description"].value()
+
+    ## Checks the answer with `callable`, or the block, when the field is left: it takes the
+    ## value and returns an error message, or nil when it's fine. See `TerminalForms.not_empty`
+    ## and the others there.
+    def validate(callable = nil, &block)
+      @validator = callable == nil ? block : callable
+      self
+    end
+
+    ## Why the answer was refused, or nil.
+    def error() -> String | Nil = @error
+
+    # The error for `value`, or nil.
+    def problem_with(value) -> String | Nil = @validator == nil ? nil : @validator.call(value)
+
+    ## Checks the answer now. Returns true when it's fine; otherwise `error()` says why.
+    def valid?() -> Bool
+      @error = self.problem_with(self.value())
+      @error == nil
+    end
+
+    ## Draws this field with its own theme, whatever the form's.
+    def theme(theme: TerminalForms::Theme)
+      @theme = theme
+      self
+    end
+
+    ## Gives this field its own keys, whatever the form's.
+    def key_map(map: TerminalForms::KeyMap)
+      @own_keys = true
+      self.take_keys(map)
+      self
+    end
+
+    ## The lines the field takes, its title and description among them. By default it takes
+    ## what it needs.
+    def height(n: Int)
+      @height = n
+      self
+    end
+
+    # What the form gives its fields: a theme and keys for those without their own.
+    def inherit(theme, map)
+      @form_theme = theme if theme != nil
+      self.take_keys(map) if map != nil && !@own_keys
+    end
+
+    def take_keys(map: TerminalForms::KeyMap)
+      @keys = map.copy(self.key_set())
+    end
+
+    ## The columns the field may take, its frame among them.
+    def width(n: Int)
+      @width = n
+      self
+    end
+
+    # The most lines there's room for on the page; 0 means no limit.
+    def fit(lines: Int)
+      @room = lines
+    end
+
+    # Whether this is the first or last field of the form, which decides the keys on offer.
+    def place(first: Bool, last: Bool)
+      @keys["previous"].enable(!first)
+      @keys["next"].enable(!last)
+      @keys["submit"].enable(last)
+    end
+
+    ## Whether the form passes over this field, as it does over notes.
+    def skip?() -> Bool = false
+
+    # A page with nothing but skipped fields stops at the last one.
+    def stop_here()
+      nil
+    end
+
+    ## Whether the field wants the whole page for itself now.
+    def zoom?() -> Bool = false
+
+    ## The cursor of the field's text, or nil when it has none.
+    def caret() = nil
+
+    ## Gives the field the cursor. Returns a command, or nil.
+    def focus()
+      @focused = true
+      nil
+    end
+
+    ## Takes the cursor away and checks the answer.
+    def blur()
+      @focused = false
+      self.valid?()
+      nil
+    end
+
+    # Works out what follows other fields. Returns a command, or nil.
+    def refresh(now: Bool = false)
+      cmds = []
+      @dynamics.each() do |name, dynamic|
+        cmds.push(dynamic.refresh(@id, name, now))
+        self.changed(name) if dynamic.take_change()
+      end
+      TerminalProgram.batch(cmds)
+    end
+
+    # The dynamic value `name` was replaced.
+    def changed(name: String)
+      nil
+    end
+
+    ## Handles a message: keys and pastes when focused, and answers to its own commands.
+    ## Returns a command, or nil.
+    def update(msg)
+      if msg.is_a?(TerminalProgram::KeyMsg)
+        return @focused ? self.press(msg.key()) : nil
+      end
+      if msg.is_a?(TerminalProgram::PasteMsg)
+        return @focused ? self.press("paste:" + msg.text()) : nil
+      end
+      if msg.is_a?(TerminalForms::DynamicMsg) && msg.id() == @id
+        dynamic = @dynamics[msg.name()]
+        dynamic.receive(msg)
+        self.changed(msg.name()) if dynamic.take_change()
+        return nil
+      end
+      self.hear(msg)
+    end
+
+    # Any other message.
+    def hear(msg) = nil
+
+    ## Handles a key.
+    def press(key: String) = self.navigate(key)
+
+    # The keys that leave the field. Going on needs a valid answer; going back doesn't.
+    def navigate(key: String)
+      if @keys["previous"].match?(key)
+        self.go(:previous)
+      elsif @keys["next"].match?(key) || @keys["submit"].match?(key)
+        self.go(:next) if self.valid?()
+      end
+      nil
+    end
+
+    # Asks the form to move on or back.
+    def go(direction: Symbol)
+      @move = direction
+    end
+
+    # Where the field asked to go, `:next` or `:previous`, or nil. Asking clears it.
+    def take_move()
+      move = @move
+      @move = nil
+      move
+    end
+
+    ## The bindings that apply now, for help.
+    def key_binds() -> Array = [@keys["previous"], @keys["submit"], @keys["next"]]
+
+    # The theme's style `name` for the field as it is now.
+    def style(name: String) -> TerminalPaint::Style
+      theme = @theme || @form_theme || TerminalForms::Theme.charm()
+      theme.style(@focused ? "focused" : "blurred", name)
+    end
+
+    # The frame style: a note's is a card.
+    def frame() -> TerminalPaint::Style = self.style("base")
+
+    # The columns inside the frame.
+    def inner_width() -> Int = [@width - self.frame().horizontal_frame(), 1].max()
+
+    # The title and description, as drawn.
+    def heading() -> String
+      width = self.inner_width()
+      parts = []
+      title = self.title_text()
+      mark = @error == nil ? "" : self.style("error_indicator").to_s()
+      parts.push(TerminalForms.wrapped(self.style("title"), title, width) + mark) if title != ""
+      description = self.description_text()
+      parts.push(TerminalForms.wrapped(self.style("description"), description, width)) if description != ""
+      parts.join("\n")
+    end
+
+    # The lines left for the body: 0 when it can take what it needs.
+    def body_height() -> Int
+      limit = @height
+      limit = @room if @room > 0 && (limit == 0 || limit > @room)
+      return 0 if limit == 0
+      heading = self.heading()
+      [limit - (heading == "" ? 0 : TerminalPaint.height(heading)), 1].max()
+    end
+
+    # What's under the title, `width` columns wide.
+    def body(width: Int) -> String = ""
+
+    ## The field as drawn.
+    def view() -> String
+      heading = self.heading()
+      body = self.body(self.inner_width())
+      text = heading == "" ? body : (body == "" ? heading : heading + "\n" + body)
+      frame = self.frame()
+      outside = frame.get_horizontal_border_size() + frame.get_horizontal_margins()
+      frame = frame.width([@width - outside, 1].max())
+      frame = frame.height(@height - frame.get_vertical_border_size()) if @height > 0
+      frame.render(text)
+    end
+
+    ## Asks for the answer a line at a time, for the accessible mode. Returns false when the
+    ## input ended.
+    def ask(prompter: TerminalForms::Prompter) -> Bool = true
+
+    # The title, or `other` when there's none, to prompt with.
+    def prompt_title(other: String) -> String
+      title = self.title_text()
+      self.style("title").render(title == "" ? other : title)
+    end
+
+    ## Runs the field on its own. Returns true when it was answered; `options` are the form's
+    ## (see `Form#run`).
+    ##
+    ## ```ruby
+    ## require_cut "terminal_forms"
+    ##
+    ## sure = TerminalForms::Confirm.new().title("Are you sure?")
+    ## sure.run({"input": "y", "output": TerminalProgram::Recorder.new()})   # => true
+    ## sure.value()   # => true
+    ## ```
+    def run(options: Hash = {}) -> Bool = TerminalForms.run(self, options)
+  end
+end

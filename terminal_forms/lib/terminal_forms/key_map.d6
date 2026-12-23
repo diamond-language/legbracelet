@@ -1,0 +1,85 @@
+module TerminalForms
+  ## The keys of a form, as named bindings in a set for each kind of field: `"input"`, `"text"`,
+  ## `"select"`, `"multi_select"`, `"confirm"`, `"note"`, `"file"`, and `"form"` for the whole
+  ## form (`quit`). `bind` replaces one, and `form.key_map(map)` uses the map.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## keys = TerminalForms::KeyMap.new()
+  ## keys.bind("form", "quit", TerminalWidgets::Binding.new(["ctrl-c", "escape"], "esc", "quit"))
+  ## keys.binding("form", "quit").match?("escape")   # => true
+  ## keys.names("note")   # => ["previous", "next", "submit"]
+  ## ```
+  class KeyMap
+    def initialize()
+      back = ["previous", ["shift-tab"], "shift+tab", "back"]
+      submit = ["submit", ["enter"], "enter", "submit"]
+      filter = [
+        ["filter", ["/"], "/", "filter"],
+        ["clear_filter", ["escape"], "esc", "clear filter"]
+      ]
+      moves = [
+        ["up", ["up", "k", "ctrl-k", "ctrl-p"], "↑", "up"],
+        ["down", ["down", "j", "ctrl-j", "ctrl-n"], "↓", "down"],
+        ["half_up", ["ctrl-u"], "ctrl+u", "½ page up"],
+        ["half_down", ["ctrl-d"], "ctrl+d", "½ page down"],
+        ["top", ["home", "g"], "g/home", "go to start"],
+        ["bottom", ["end", "G"], "G/end", "go to end"]
+      ]
+      @sets = {}
+      self.define("form", [["quit", ["ctrl-c"], "ctrl+c", "quit"]])
+      self.define("input", [["accept_suggestion", ["ctrl-e"], "ctrl+e", "complete"], back,
+                            ["next", ["enter", "tab"], "enter", "next"], submit])
+      self.define("text", [["new_line", ["alt-enter", "shift-enter", "ctrl-j"], "alt+enter", "new line"],
+                           ["editor", ["ctrl-e"], "ctrl+e", "open editor"], back,
+                           ["next", ["tab", "enter"], "enter", "next"], submit])
+      self.define("select", moves + filter + [["set_filter", ["escape"], "esc", "set filter"],
+                                              ["left", ["left", "h"], "←", "left"], ["right", ["right", "l"], "→", "right"],
+                                              back, ["next", ["enter", "tab"], "enter", "select"], submit])
+      self.define("multi_select", moves + filter + [["set_filter", ["enter", "escape"], "esc", "set filter"],
+                                                    ["toggle", [" ", "x"], "x", "toggle"],
+                                                    ["select_all", ["ctrl-a"], "ctrl+a", "select all"],
+                                                    ["select_none", ["ctrl-a"], "ctrl+a", "select none"],
+                                                    back, ["next", ["enter", "tab"], "enter", "confirm"], submit])
+      self.define("confirm", [["toggle", ["left", "right", "h", "l"], "←/→", "toggle"], back,
+                              ["next", ["enter", "tab"], "enter", "next"], submit,
+                              ["accept", ["y", "Y"], "y", "Yes"], ["reject", ["n", "N"], "n", "No"]])
+      self.define("note", [back, ["next", ["enter", "tab"], "enter", "next"], submit])
+      self.define("file", [["open", ["enter", "right", "l"], "enter", "open"], ["close", ["escape"], "esc", "close"], back,
+                           ["next", ["tab"], "tab", "next"], submit])
+    end
+
+    # A set from rows of [name, keys, key shown in help, help].
+    def define(set: String, rows: Array)
+      @sets[set] = {}
+      rows.each() do |row|
+        @sets[set][row[0]] = TerminalWidgets::Binding.new(row[1], row[2], row[3])
+      end
+    end
+
+    ## Replaces the binding `name` of `set`.
+    def bind(set: String, name: String, binding: TerminalWidgets::Binding)
+      self.binding(set, name)
+      @sets[set][name] = binding
+      self
+    end
+
+    def binding(set: String, name: String) -> TerminalWidgets::Binding
+      found = (@sets[set] || {})[name]
+      raise ArgumentError.new("no key binding #{set} #{name}") if found == nil
+      found
+    end
+
+    def names(set: String) -> Array = @sets[set].keys()
+
+    ## Copies of the bindings of `set` by name, for one field to turn on and off.
+    def copy(set: String) -> Hash
+      copies = {}
+      @sets[set].each() do |name, binding|
+        copies[name] = TerminalWidgets::Binding.new(binding.keys(), binding.help_key(), binding.help()).enable(binding.enabled?())
+      end
+      copies
+    end
+  end
+end

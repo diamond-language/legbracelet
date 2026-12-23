@@ -1,0 +1,66 @@
+module TerminalForms
+  ## How a form lays its groups out. A layout has `pages(groups)`, which splits the groups into
+  ## pages, `group_width(width)`, a group's share of the form's width, and
+  ## `view(form, groups, least, most)`, which draws one page. This one, the default, shows a
+  ## group at a time.
+  class PageLayout
+    def pages(groups: Array) -> Array = groups.map() do |group| [group] end
+    def group_width(width: Int) -> Int = width
+    def view(form, groups: Array, least: Int, most: Int) -> String = groups[0].view(least, most)
+
+    # One group as part of a page: its header over its fields.
+    def block(group: TerminalForms::Group, room: Int) -> String
+      header = group.header()
+      text = group.content(room)[0]
+      header == "" ? text : header + "\n\n" + text
+    end
+
+    # Rows of groups over the footer of the one with the cursor.
+    def with_footer(form, blocks: Array) -> String
+      footer = form.current_group().footer(form.total_width())
+      blocks = blocks + [footer] if footer != ""
+      blocks.join("\n\n")
+    end
+  end
+
+  ## All groups at once, one under the other.
+  class StackLayout < TerminalForms::PageLayout
+    def pages(groups: Array) -> Array = groups.empty?() ? [] : [groups]
+
+    def view(form, groups: Array, least: Int, most: Int) -> String
+      self.with_footer(form, groups.map() do |group| self.block(group, 0) end)
+    end
+  end
+
+  ## Groups in `rows` of `columns`, a page of them at a time.
+  class GridLayout < TerminalForms::PageLayout
+    def initialize(rows: Int, columns: Int)
+      raise ArgumentError.new("a grid has 1 row and 1 column or more") if rows < 1 || columns < 1
+      @rows = rows
+      @columns = columns
+    end
+
+    def pages(groups: Array) -> Array = groups.each_slice(@rows * @columns).to_a()
+    def group_width(width: Int) -> Int = [width / @columns, 1].max()
+
+    def view(form, groups: Array, least: Int, most: Int) -> String
+      rows = groups.each_slice(@columns).to_a().map() do |row|
+        blocks = row.map() do |group| self.block(group, 0) end
+        TerminalPaint.join_horizontal(:top, *blocks)
+      end
+      self.with_footer(form, rows)
+    end
+  end
+
+  ## One group at a time: the default.
+  def self.pages() -> TerminalForms::PageLayout = TerminalForms::PageLayout.new()
+
+  ## All groups at once, one under the other.
+  def self.stack() -> TerminalForms::PageLayout = TerminalForms::StackLayout.new()
+
+  ## `n` groups side by side.
+  def self.columns(n: Int) -> TerminalForms::PageLayout = TerminalForms::GridLayout.new(1, n)
+
+  ## `rows` rows of `columns` groups.
+  def self.grid(rows: Int, columns: Int) -> TerminalForms::PageLayout = TerminalForms::GridLayout.new(rows, columns)
+end

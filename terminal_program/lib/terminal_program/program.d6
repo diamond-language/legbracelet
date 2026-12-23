@@ -223,8 +223,8 @@ module TerminalProgram
     end
 
     def size() -> Array
-      if @output == STDOUT && IO.tty?(:stdout)
-        rows = STDOUT.winsize()
+      if @output == STDOUT || @output == STDERR
+        rows = @output.winsize()
         return [rows[1], rows[0]] if rows != nil
       end
       @options["size"] || [80, 24]

@@ -1,0 +1,389 @@
+module TerminalForms
+  ## A choice in a `Select` or `MultiSelect`: what shows, and the value it stands for.
+  class Option
+    attr label: String
+    attr value
+
+    def initialize(label: String, value, selected: Bool = false)
+      @label = label
+      @value = value
+      @selected = selected
+    end
+
+    def selected?() -> Bool = @selected
+
+    ## Chosen at the start, or not.
+    def selected(on: Bool = true)
+      @selected = on
+      self
+    end
+  end
+
+  ## A choice that shows as `label` and stands for `value`.
+  def self.option(label: String, value) -> TerminalForms::Option = TerminalForms::Option.new(label, value)
+
+  # What Select and MultiSelect share: the options, a filter over them, and a list that scrolls
+  # to keep the cursor in sight.
+  class Choices < TerminalForms::Field
+    def initialize(key: String = "")
+      super(key)
+      @dynamics["options"] = TerminalForms::Dynamic.new([])
+      @options = []
+      @shown = []
+      @cursor = 0
+      @offset = 0
+      @filterable = true
+      @filtering = false
+      @filter = TerminalWidgets::TextInput.new("/").blur()
+      @spinner = TerminalWidgets::Spinner.new(:line)
+    end
+
+    ## The choices: values, which show as themselves, or `TerminalForms.option(label, value)`.
+    def options(items: Array)
+      @dynamics["options"].set(items)
+      self.changed("options")
+      self
+    end
+
+    ## Works the choices out from other fields; see `title_from`. While a `background` callable
+    ## runs, the list shows a spinner. The field is 10 lines tall unless `height` says otherwise.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_forms"
+    ##
+    ## country = TerminalForms::Select.new("country").options(["Canada", "Mexico"])
+    ## region = TerminalForms::Select.new("region").options_from([country]) do |name|
+    ##   name == "Canada" ? ["Ontario", "Yukon"] : ["Jalisco", "Oaxaca"]
+    ## end
+    ## region.refresh()
+    ## region.value()   # => "Ontario"
+    ## country.set_value("Mexico")
+    ## region.refresh()
+    ## region.value()   # => "Jalisco"
+    ## ```
+    def options_from(fields: Array, callable = nil, background: Bool = false, &block)
+      @dynamics["options"].follow(fields, callable == nil ? block : callable, background)
+      @height = 10 if @height == 0
+      self
+    end
+
+    ## Whether `/` filters the choices (yes unless changed).
+    def filterable(on: Bool = true)
+      @filterable = on
+      self
+    end
+
+    ## Starts with the filter open, ready to type in.
+    def filtering(on: Bool = true)
+      @filtering = on
+      on ? @filter.focus() : @filter.blur()
+      self
+    end
+
+    def filtering?() -> Bool = @filtering
+
+    ## The value under the cursor, or nil when nothing shows.
+    def hovered() = @shown.empty?() ? nil : @shown[@cursor].value()
+
+    def changed(name: String)
+      return nil unless name == "options"
+      @options = @dynamics["options"].value().map() do |item|
+        item.is_a?(TerminalForms::Option) ? TerminalForms::Option.new(item.label(), item.value(), item.selected?()) : TerminalForms::Option.new(item.to_s(), item)
+      end
+      @filter.reset()
+      self.filtering(false) if @filtering && @dynamics["options"].follows?()
+      @shown = @options
+      @offset = 0
+      self.options_changed()
+    end
+
+    # The options were replaced; keep the answer if it's still there.
+    def options_changed()
+      nil
+    end
+
+    # The cursor moved.
+    def moved()
+      nil
+    end
+
+    def loading?() -> Bool = @dynamics["options"].waiting() != nil
+
+    def refresh(now: Bool = false)
+      before = self.loading?()
+      cmd = super(now)
+      return cmd if before || !self.loading?()
+      TerminalProgram.batch([cmd, @spinner.start_command()])
+    end
+
+    def hear(msg)
+      return nil unless self.loading?()
+      @spinner.handle(msg)
+    end
+
+    def caret() = @filtering ? @filter.caret() : nil
+
+    def move_to(index: Int)
+      @cursor = [[index, 0].max(), [@shown.length() - 1, 0].max()].min()
+      self.moved()
+    end
+
+    # Shows the options that contain the filter's text, ignoring case.
+    def apply_filter()
+      wanted = @filter.value().downcase()
+      @shown = @options.select() do |option| option.label().downcase().include?(wanted) end
+      @offset = 0
+      @cursor = 0
+      self.moved()
+    end
+
+    def clear_filter()
+      current = @shown.empty?() ? nil : @shown[@cursor]
+      @filter.reset()
+      @shown = @options
+      found = @options.index() do |option| option == current end
+      @cursor = found == nil ? 0 : found
+      self.moved()
+    end
+
+    # The keys of the list and its filter; false for a key they don't use.
+    def list_key(key: String) -> Bool
+      typing = @filtering && (TerminalWidgets.printable?(key) || key.start_with?("paste:"))
+      if @filtering && !typing && @keys["set_filter"].match?(key)
+        self.clear_filter() if @shown.empty?()
+        self.filtering(false)
+      elsif typing
+        @filter.update(key)
+        self.apply_filter()
+      elsif !@filtering && @filterable && @keys["filter"].match?(key)
+        self.filtering(true)
+      elsif !@filtering && @filter.value() != "" && @keys["clear_filter"].match?(key)
+        self.clear_filter()
+      elsif @keys["half_up"].match?(key)
+        self.move_to(@cursor - [self.list_height() / 2, 1].max())
+      elsif @keys["half_down"].match?(key)
+        self.move_to(@cursor + [self.list_height() / 2, 1].max())
+      elsif @filtering && !@keys["up"].match?(key) && !@keys["down"].match?(key)
+        before = @filter.value()
+        return false unless @filter.update(key)
+        self.apply_filter() if @filter.value() != before
+      elsif @keys["up"].match?(key)
+        self.step(-1)
+      elsif @keys["down"].match?(key)
+        self.step(1)
+      elsif @keys["top"].match?(key)
+        self.move_to(0)
+      elsif @keys["bottom"].match?(key)
+        self.move_to(@shown.length() - 1)
+      else
+        return false
+      end
+      true
+    end
+
+    # One up or down.
+    def step(by: Int)
+      self.move_to(@cursor + by)
+    end
+
+    # The filter's bindings, as they apply now.
+    def filter_binds() -> Array
+      return [] unless @filterable
+      @keys["filter"].enable(!@filtering)
+      @keys["set_filter"].enable(@filtering)
+      @keys["clear_filter"].enable(!@filtering && @filter.value() != "")
+      [@keys["filter"], @keys["set_filter"], @keys["clear_filter"]]
+    end
+
+    # While filtering, the title's place is the filter's.
+    def heading() -> String
+      if @filtering
+        @filter.width([self.inner_width() - 1, 1].max())
+        @filter.styles(self.style("prompt"), self.style("text"), self.style("placeholder"), self.style("cursor"))
+        lines = [@filter.view()]
+      else
+        text = super()
+        return text if @filter.value() == ""
+        lines = text == "" ? [] : [text]
+        lines.push(self.style("description").render("/" + @filter.value()))
+        return lines.join("\n")
+      end
+      description = self.description_text()
+      lines.push(TerminalForms.wrapped(self.style("description"), description, self.inner_width())) if description != ""
+      lines.join("\n")
+    end
+
+    # The columns of an option's label.
+    def label_width(width: Int) -> Int = width
+
+    def label_height(option: TerminalForms::Option, width: Int) -> Int = TerminalPaint.wrap(option.label(), width).length()
+
+    # The lines of the list: what all options need, or what there's room for.
+    def list_height() -> Int
+      width = [self.label_width(self.inner_width()), 1].max()
+      needed = 0
+      @options.each() do |option| needed += self.label_height(option, width) end
+      needed = [needed, 1].max()
+      room = self.body_height()
+      return needed if room == 0
+      @height > 0 ? room : [needed, room].min()
+    end
+
+    # One option as drawn; `index` is its place among those shown.
+    def draw_option(option: TerminalForms::Option, index: Int, width: Int) -> String = option.label()
+
+    def body(width: Int) -> String
+      waited = @dynamics["options"].waiting()
+      height = self.list_height()
+      if waited != nil && waited > 0.025
+        lines = [self.style("selector").unset_string().render(@spinner.view()) + " Loading..."]
+      elsif @shown.empty?()
+        lines = [self.style("placeholder").render(@options.empty?() ? "Nothing to choose from." : "No matches.")]
+      else
+        lines = self.visible_lines(width, height)
+      end
+      lines.push("") while lines.length() < height
+      lines.join("\n")
+    end
+
+    # The lines in sight, scrolled as little as needed to show the option under the cursor.
+    def visible_lines(width: Int, height: Int) -> Array
+      room = [self.label_width(width), 1].max()
+      heights = @shown.map() do |option| self.label_height(option, room) end
+      above = 0
+      heights.take(@cursor).each() do |lines| above += lines end
+      @offset = above + heights[@cursor] - height if above + heights[@cursor] > @offset + height
+      @offset = above if above < @offset
+      total = above
+      heights.drop(@cursor).each() do |lines| total += lines end
+      @offset = [@offset, [total - height, 0].max()].min()
+      lines = []
+      top = 0
+      @shown.each_with_index() do |option, index|
+        bottom = top + heights[index]
+        if bottom > @offset && top < @offset + height
+          drawn = TerminalPaint.lines(self.draw_option(option, index, room))
+          drawn.each_with_index() do |line, row|
+            lines.push(line) if top + row >= @offset && top + row < @offset + height
+          end
+        end
+        top = bottom
+      end
+      lines
+    end
+  end
+
+  ## One choice from a list. The answer is the value under the cursor.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## level = TerminalForms::Select.new("level").title("Sauce level").options([
+  ##   TerminalForms.option("None", 0), TerminalForms.option("Some", 1), TerminalForms.option("A lot", 2)
+  ## ])
+  ## level.run({"input": "/lot\r", "output": TerminalProgram::Recorder.new()})   # => true
+  ## level.value()   # => 2
+  ## ```
+  class Select < TerminalForms::Choices
+    def initialize(key: String = "")
+      super(key)
+      @value = nil
+      @inline = false
+    end
+
+    def key_set() -> String = "select"
+    def value() = @value
+
+    ## Puts the cursor on the choice with this value. Before the options are known, it's the one
+    ## to start on.
+    def set_value(value)
+      @value = value
+      found = @shown.index() do |option| option.value() == value end
+      @cursor = found if found != nil
+      self
+    end
+
+    ## Shows one choice at a time, on a line, changed with left and right.
+    def inline(on: Bool = true)
+      @inline = on
+      self
+    end
+
+    def options_changed()
+      found = @options.index() do |option| option.value() == @value end
+      found = @options.index() do |option| option.selected?() end if found == nil
+      @cursor = found == nil ? 0 : found
+      @value = nil if @options.empty?()
+      self.moved()
+    end
+
+    def moved()
+      @value = @shown[@cursor].value() unless @shown.empty?()
+    end
+
+    # A filter nothing matched leaves the answer as it was.
+    def clear_filter()
+      kept = @value
+      super()
+      self.set_value(kept)
+    end
+
+    # Goes around at the ends.
+    def step(by: Int)
+      return nil if @shown.empty?()
+      self.move_to((@cursor + by + @shown.length()) % @shown.length())
+    end
+
+    def press(key: String)
+      @error = nil
+      if @inline && !@filtering && (@keys["left"].match?(key) || @keys["right"].match?(key))
+        self.step(@keys["left"].match?(key) ? -1 : 1)
+      elsif !self.list_key(key) && !@shown.empty?() && !self.loading?()
+        self.navigate(key)
+        self.filtering(false) if @move != nil
+      end
+      nil
+    end
+
+    def key_binds() -> Array
+      moves = @inline ? [@keys["left"], @keys["right"]] : [@keys["up"], @keys["down"]]
+      moves + self.filter_binds() + [@keys["previous"], @keys["submit"], @keys["next"]]
+    end
+
+    def label_width(width: Int) -> Int = width - TerminalPaint.width(self.style("selector").to_s())
+
+    def draw_option(option: TerminalForms::Option, index: Int, width: Int) -> String
+      selector = self.style("selector").to_s()
+      chosen = index == @cursor
+      label = TerminalForms.wrapped(self.style(chosen ? "selected_option" : "unselected_option"), option.label(), width)
+      TerminalPaint.join_horizontal(:top, chosen ? selector : " " * TerminalPaint.width(selector), label)
+    end
+
+    def list_height() -> Int = @inline ? 1 : super()
+
+    def visible_lines(width: Int, height: Int) -> Array
+      return super(width, height) unless @inline
+      before = self.style("previous_indicator")
+      after = self.style("next_indicator")
+      ends = TerminalPaint.width(before.to_s()) + TerminalPaint.width(after.to_s())
+      label = TerminalPaint.truncate(@shown[@cursor].label(), [width - ends, 1].max())
+      [before.faint(@cursor == 0).to_s() + self.style("selected_option").render(label) + after.faint(@cursor == @shown.length() - 1).to_s()]
+    end
+
+    def ask(prompter: TerminalForms::Prompter) -> Bool
+      return true if @options.empty?()
+      prompter.say(self.prompt_title("Select:"))
+      @options.each_with_index() do |option, index|
+        line = "#{index + 1}. #{option.label()}"
+        prompter.say(option.value() == @value ? self.style("selected_option").render(line) : line)
+      end
+      loop do
+        number = prompter.ask_number("Enter a number from 1 to #{@options.length()}: ", 1, @options.length(), @cursor + 1)
+        return false if number == nil
+        self.set_value(@options[number - 1].value())
+        return true if self.valid?()
+        prompter.say(@error)
+      end
+    end
+  end
+end

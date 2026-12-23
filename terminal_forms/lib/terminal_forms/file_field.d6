@@ -1,0 +1,152 @@
+module TerminalForms
+  ## A file chosen from the disk. Enter opens the browser, which takes the whole page; there,
+  ## enter opens a directory or picks a file, and escape closes it.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## dir = Dir.mktmpdir()
+  ## File.write(File.join(dir, "notes.md"), "hi")
+  ## file = TerminalForms::FileField.new("file").title("Which file?").directory(dir).allowed([".md"])
+  ## file.run({"input": "\r\r", "output": TerminalProgram::Recorder.new()})   # => true
+  ## File.basename(file.value())   # => "notes.md"
+  ## Dir.delete_tree(dir)
+  ## ```
+  class FileField < TerminalForms::Field
+    def initialize(key: String = "")
+      super(key)
+      @picker = TerminalWidgets::FilePicker.new(Dir.pwd(), 76, 10)
+      @value = ""
+      @extensions = []
+      @kind = :files
+      @picking = false
+    end
+
+    def key_set() -> String = "file"
+
+    ## The chosen path, or `""`.
+    def value() -> String = @value
+
+    def set_value(path: String)
+      @value = path
+      self
+    end
+
+    ## The directory to start in: the current one unless changed.
+    def directory(path: String)
+      @picker.go(path)
+      self
+    end
+
+    ## Only files with these extensions (`[".d6", ".md"]`) can be picked.
+    def allowed(extensions: Array)
+      @extensions = extensions
+      @picker.allowed(extensions)
+      self
+    end
+
+    ## What can be picked: `:files` (the default), `:directories` or `:both`. Where a directory
+    ## can be, enter picks it and right opens it.
+    def pick(kind: Symbol)
+      raise ArgumentError.new("pick :files, :directories or :both") unless [:files, :directories, :both].include?(kind)
+      @kind = kind
+      @picker.directories_only(kind == :directories)
+      @picker.pick_directories(kind != :files)
+      self
+    end
+
+    ## Opens the browser at once.
+    def picking(on: Bool = true)
+      @picking = on
+      self
+    end
+
+    def picking?() -> Bool = @picking
+
+    def show_hidden(on: Bool = true)
+      @picker.show_hidden(on)
+      self
+    end
+
+    def show_size(on: Bool = true)
+      @picker.show_size(on)
+      self
+    end
+
+    def show_permissions(on: Bool = true)
+      @picker.show_permissions(on)
+      self
+    end
+
+    def zoom?() -> Bool = @focused && @picking
+
+    def blur()
+      @picking = false
+      super()
+    end
+
+    def press(key: String)
+      @error = nil
+      return self.browse(key) if @picking
+      if @keys["open"].match?(key) && !(@value != "" && key == "enter")
+        @picking = true
+      else
+        self.navigate(key)
+      end
+      nil
+    end
+
+    def browse(key: String)
+      if @keys["close"].match?(key)
+        @picking = false
+      elsif @keys["previous"].match?(key) || @keys["next"].match?(key)
+        @picking = false
+        self.navigate(key)
+      elsif @picker.update(key) && @picker.chosen() != nil
+        @value = @picker.take_chosen()
+        @picking = false
+        self.go(:next) if self.valid?()
+      end
+      nil
+    end
+
+    def key_binds() -> Array
+      return @picker.keys() + [@keys["close"]] if @picking
+      # With a file chosen, enter goes on and right opens the browser again.
+      again = TerminalWidgets::Binding.new(["right", "l"], "→", "choose another")
+      [@value == "" ? @keys["open"] : again, @keys["previous"], @keys["submit"], @keys["next"]]
+    end
+
+    def body(width: Int) -> String
+      return self.style("selected_option").render(TerminalPaint.truncate(@value, width)) if !@picking && @value != ""
+      return self.style("placeholder").render("No file selected.") unless @picking
+      room = self.body_height()
+      @picker.resize(width, room == 0 ? 10 : room)
+      muted = self.style("placeholder")
+      @picker.styles(self.style("prompt"), self.style("directory"), self.style("file"), muted)
+      @picker.view()
+    end
+
+    def ask(prompter: TerminalForms::Prompter) -> Bool
+      kind = @kind
+      extensions = @extensions
+      validator = @validator
+      def check(path: String)
+        full = File.expand_path(path)
+        return "no such file" if path == "" || !File.exist?(full)
+        if File.directory?(full)
+          return "that's a directory" if kind == :files
+        elsif kind == :directories
+          return "that's not a directory"
+        elsif !extensions.empty?() && !extensions.include?(File.extname(full))
+          return "must end in #{extensions.join(" or ")}"
+        end
+        validator == nil ? nil : validator.call(path)
+      end
+      answer = prompter.ask(self.prompt_title("Choose a file:") + " ", @value, check)
+      return false if answer == nil
+      @value = answer
+      true
+    end
+  end
+end

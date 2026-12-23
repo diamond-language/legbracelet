@@ -1,0 +1,153 @@
+require_cut "terminal"
+require_cut "terminal_paint"
+require_cut "terminal_program"
+require_cut "terminal_widgets"
+
+## Forms and prompts for the terminal, in the design of Charm's Huh. A form is one or more
+## groups, shown a page at a time, and a group is one or more fields: `Input`, `Text`,
+## `Select`, `MultiSelect`, `Confirm`, `Note` and `FileField`.
+##
+## `form.run()` asks the questions and returns true when the form was completed; `form.get(key)`
+## is the answer of the field with that key. A form is also a `terminal_program` model, so it
+## can be part of a larger program.
+##
+## ```ruby
+## require_cut "terminal_forms"
+##
+## form = TerminalForms::Form.new([
+##   TerminalForms::Group.new([
+##     TerminalForms::Input.new("name").title("Your name?"),
+##     TerminalForms::Select.new("size").title("Size?").options(["small", "large"])
+##   ])
+## ])
+## form.run({"input": "Ada\r\e[B\r", "output": TerminalProgram::Recorder.new()})   # => true
+## form.values()   # => {"name": "Ada", "size": "large"}
+## ```
+module TerminalForms
+  # Ids for forms and fields, so each knows its own messages.
+  IDS = {"next" => 0}
+
+  def self.next_id() -> Int
+    IDS["next"] += 1
+    IDS["next"]
+  end
+
+  # `text` wrapped to `width` columns and drawn in `style`.
+  def self.wrapped(style: TerminalPaint::Style, text: String, width: Int) -> String
+    style.render(TerminalPaint.wrap(text, [width, 1].max()).join("\n"))
+  end
+
+  ## Runs one field on its own, without help. Returns true when it was answered. Fields have
+  ## this as `run`.
+  def self.run(field: TerminalForms::Field, options: Hash = {}) -> Bool
+    TerminalForms::Form.new([TerminalForms::Group.new([field])]).show_help(false).run(options)
+  end
+
+  ## A validator that refuses empty text. A validator is any callable that takes a field's
+  ## value and returns an error message, or nil when the value is fine.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## TerminalForms.not_empty().call("")      # => "can't be empty"
+  ## TerminalForms.not_empty().call("Ada")   # => nil
+  ## ```
+  def self.not_empty()
+    def filled(value) = value.length() == 0 ? "can't be empty" : nil
+    filled
+  end
+
+  ## A validator that wants at least `n` characters (or choices).
+  def self.min_length(n: Int)
+    def long_enough(value) = value.length() < n ? "must be at least #{n} long" : nil
+    long_enough
+  end
+
+  ## A validator that wants at most `n` characters (or choices).
+  def self.max_length(n: Int)
+    def short_enough(value) = value.length() > n ? "must be at most #{n} long" : nil
+    short_enough
+  end
+
+  ## A validator that wants from `low` to `high` characters (or choices).
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## TerminalForms.length_between(2, 4).call("abcde")   # => "must be at most 4 long"
+  ## ```
+  def self.length_between(low: Int, high: Int)
+    shortest = TerminalForms.min_length(low)
+    longest = TerminalForms.max_length(high)
+    def within(value) = shortest.call(value) || longest.call(value)
+    within
+  end
+
+  ## A validator that wants one of `allowed`.
+  def self.one_of(allowed: Array)
+    def listed(value) = allowed.include?(value) ? nil : "must be one of: #{allowed.join(", ")}"
+    listed
+  end
+
+  ## Draws light markup: `*bold*`, `_italic_` and `` `code` ``, with a backslash before a mark
+  ## that should show as it is. Notes draw their description with it.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## TerminalPaint.use_profile(:none)
+  ## TerminalForms.markup("a *b* 2 \\* 3")   # => "a b 2 * 3"
+  ## ```
+  def self.markup(text: String) -> String
+    out = StringBuilder.new()
+    piece = StringBuilder.new()
+    bold = false
+    italic = false
+    code = false
+    escaped = false
+    text.chars().each() do |char|
+      mark = !escaped && (code ? char == "`" : ["\\", "*", "_", "`"].include?(char))
+      escaped = false
+      unless mark
+        piece.append(char)
+        next
+      end
+      if char == "\\"
+        escaped = true
+        next
+      end
+      out.append(TerminalForms.marked(piece.to_s(), bold, italic, code))
+      piece = StringBuilder.new()
+      bold = !bold if char == "*"
+      italic = !italic if char == "_"
+      code = !code if char == "`"
+    end
+    out.append(TerminalForms.marked(piece.to_s(), bold, italic, code))
+    out.to_s()
+  end
+
+  # One stretch of `markup` text.
+  def self.marked(text: String, bold: Bool, italic: Bool, code: Bool) -> String
+    return "" if text == ""
+    return TerminalPaint::Style.new().foreground(7).background(0).render(" #{text} ") if code
+    return text unless bold || italic
+    TerminalPaint::Style.new().bold(bold).italic(italic).render(text)
+  end
+end
+
+require "./terminal_forms/theme"
+require "./terminal_forms/key_map"
+require "./terminal_forms/dynamic"
+require "./terminal_forms/prompter"
+require "./terminal_forms/field"
+require "./terminal_forms/input"
+require "./terminal_forms/text"
+require "./terminal_forms/select"
+require "./terminal_forms/multi_select"
+require "./terminal_forms/confirm"
+require "./terminal_forms/note"
+require "./terminal_forms/file_field"
+require "./terminal_forms/group"
+require "./terminal_forms/layout"
+require "./terminal_forms/form"
+require "./terminal_forms/spinner"

@@ -1,0 +1,163 @@
+module TerminalForms
+  ## One line of text: names, numbers, passwords. It can suggest completions, limit the length
+  ## and hide what's typed.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_forms"
+  ##
+  ## name = TerminalForms::Input.new("name").title("Your name?").validate(TerminalForms.not_empty())
+  ## name.run({"input": "\rAda\r", "output": TerminalProgram::Recorder.new()})   # => true
+  ## name.value()   # => "Ada"
+  ## ```
+  class Input < TerminalForms::Field
+    def initialize(key: String = "")
+      super(key)
+      @field = TerminalWidgets::TextInput.new("> ")
+      @field.blur()
+      @prompt = "> "
+      @limit = 0
+      @echo = :normal
+      @inline = false
+      @dynamics["placeholder"] = TerminalForms::Dynamic.new("")
+      @dynamics["suggestions"] = TerminalForms::Dynamic.new([])
+    end
+
+    def key_set() -> String = "input"
+    def value() -> String = @field.value()
+
+    def set_value(text: String)
+      @field.set_value(text)
+      self
+    end
+
+    ## Drawn before the text: `"> "` unless changed.
+    def prompt(text: String)
+      @prompt = text
+      @field = TerminalWidgets::TextInput.new(text).set_value(@field.value()).limit(@limit).echo(@echo).blur()
+      ["placeholder", "suggestions"].each() do |name| self.changed(name) end
+      self
+    end
+
+    ## The most characters it takes; 0 means no limit.
+    def limit(n: Int)
+      @limit = n
+      @field.limit(n)
+      self
+    end
+
+    ## `:normal`, `:password` (a dot for each character) or `:none` (nothing shows).
+    def echo(mode: Symbol)
+      raise ArgumentError.new("an echo mode is :normal, :password or :none") unless [:normal, :password, :none].include?(mode)
+      @echo = mode
+      @field.echo(mode)
+      self
+    end
+
+    ## Draws the title, the description and the text on one line.
+    def inline(on: Bool = true)
+      @inline = on
+      self
+    end
+
+    ## Shown faintly while the field is empty.
+    def placeholder(text: String)
+      @dynamics["placeholder"].set(text)
+      self.changed("placeholder")
+      self
+    end
+
+    ## Works the placeholder out from other fields; see `title_from`.
+    def placeholder_from(fields: Array, callable = nil, background: Bool = false, &block)
+      @dynamics["placeholder"].follow(fields, callable == nil ? block : callable, background)
+      self
+    end
+
+    ## Words offered as completions of what's typed. `ctrl-e` takes the one showing, and up and
+    ## down go through the others that match.
+    def suggestions(words: Array)
+      @dynamics["suggestions"].set(words)
+      self.changed("suggestions")
+      self
+    end
+
+    ## Works the suggestions out from other fields; see `title_from`.
+    def suggestions_from(fields: Array, callable = nil, background: Bool = false, &block)
+      @dynamics["suggestions"].follow(fields, callable == nil ? block : callable, background)
+      self
+    end
+
+    def changed(name: String)
+      @field.placeholder(@dynamics["placeholder"].value()) if name == "placeholder"
+      if name == "suggestions"
+        words = @dynamics["suggestions"].value()
+        @field.suggestions(words).show_suggestions(!words.empty?())
+      end
+    end
+
+    def caret() -> TerminalWidgets::Cursor = @field.caret()
+
+    def focus()
+      @focused = true
+      @field.focus()
+      nil
+    end
+
+    def blur()
+      @field.blur()
+      super()
+    end
+
+    def press(key: String)
+      @error = nil
+      suggestion = @field.current_suggestion()
+      if suggestion != nil && @keys["accept_suggestion"].match?(key)
+        @field.set_value(suggestion)
+      elsif @keys["previous"].match?(key) || @keys["next"].match?(key) || @keys["submit"].match?(key)
+        self.navigate(key)
+      else
+        @field.update(key)
+      end
+      nil
+    end
+
+    def key_binds() -> Array
+      @keys["accept_suggestion"].enable(!@dynamics["suggestions"].value().empty?())
+      [@keys["accept_suggestion"], @keys["previous"], @keys["submit"], @keys["next"]]
+    end
+
+    def body(width: Int) -> String
+      room = width - TerminalPaint.width(@prompt)
+      room = [room, @limit + 1].min() if @limit > 0
+      @field.width([room, 1].max())
+      @field.styles(self.style("prompt"), self.style("text"), self.style("placeholder"), self.style("cursor"))
+      @field.view()
+    end
+
+    def view() -> String
+      return super() unless @inline
+      parts = []
+      title = self.title_text()
+      parts.push(self.style("title").render(title) + (@error == nil ? "" : self.style("error_indicator").to_s())) if title != ""
+      parts.push(self.style("description").render(self.description_text())) if self.description_text() != ""
+      heading = parts.join(" ")
+      heading = heading + " " if heading != ""
+      line = heading + self.body(self.inner_width() - TerminalPaint.width(heading))
+      frame = self.frame()
+      frame.width([@width - frame.get_horizontal_border_size() - frame.get_horizontal_margins(), 1].max()).render(line)
+    end
+
+    def ask(prompter: TerminalForms::Prompter) -> Bool
+      limit = @limit
+      validator = @validator
+      def check(text: String)
+        return "must be at most #{limit} long" if limit > 0 && text.length() > limit
+        validator == nil ? nil : validator.call(text)
+      end
+      prompt = self.prompt_title(@echo == :normal ? "Input:" : "Password:") + " "
+      answer = @echo == :normal ? prompter.ask(prompt, self.value(), check) : prompter.ask_secret(prompt, self.value(), check)
+      return false if answer == nil
+      self.set_value(answer)
+      true
+    end
+  end
+end
