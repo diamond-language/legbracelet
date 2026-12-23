@@ -176,6 +176,18 @@ background = TerminalProgram::Program.new(Logger.new(), quiet()).start()
 background.send("from main")
 background.quit()
 check("start and wait", ["size:80x24", "from main"], background.wait().log())
+# A sent message wakes an idle program at once: five rounds waiting out the old quarter-second
+# sleep would take over a second.
+waited = 0.0
+5.times() do
+  idle = TerminalProgram::Program.new(Logger.new(), quiet()).start()
+  sleep(0.02)
+  sent = Time.monotonic()
+  idle.quit()
+  idle.wait()
+  waited += Time.monotonic() - sent
+end
+check("send wakes an idle program", true, waited < 0.6)
 released = TerminalProgram::Program.new(Logger.new(), {"input": nil, "output": TerminalProgram::Recorder.new(), "signals": false}).start()
 released.release_terminal()
 released.send("while released")
