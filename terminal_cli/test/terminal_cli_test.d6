@@ -248,6 +248,59 @@ printf '%s,' \"${COMPREPLY[@]}\"
   check("bash: #{line}", expected, ended.stdout() + ended.stderr())
 end
 
+# Whether a shell is here to test with.
+def shell?(name: String) -> Bool
+  here = Process.run(["sh", "-c", "command -v #{name}"]).success?()
+  puts("skipped the #{name} completions: #{name} isn't installed") if !here
+  here
+end
+here = {"env": {"PATH": "#{Dir.pwd()}:#{ENV["PATH"]}", "HOME": Dir.pwd()}}
+
+if shell?("fish")
+  File.write("oven.fish", oven([]).completion_script("fish"))
+  [
+    ["oven b", ["bake"]],
+    ["oven bake --k", ["--kind"]],
+    ["oven bake --kind r", ["rye"]],
+    ["oven bake --kind=oat:th", ["--kind=oat:thick", "--kind=oat:thin"]],
+    ["oven bake bread:w", ["bread:white"]],
+    ["oven show some", ["some file.txt"]]
+  ].each() do |row|
+    line, expected = row
+    ended = Process.run(["fish", "-c", "source oven.fish; complete -C " + "'#{line}'"], here)
+    words = ended.stdout().split("\n").reject() do |each| each == "" end
+    words = words.map() do |each| each.split("\t")[0].gsub("\\", "") end
+    check("fish: #{line}", expected, words.sort())
+    check("fish says nothing: #{line}", "", ended.stderr())
+  end
+end
+
+# Zsh's completion only runs inside its editor, so these stand in for what the script calls there.
+if shell?("zsh")
+  File.write("oven.zsh", oven([]).completion_script("zsh"))
+  File.write("try.zsh", "compdef() { : }
+compset() { PREFIX=\"${PREFIX#*=}\" }
+_describe() { print -rl -- \"${(@P)3}\" }
+_files() { print -r -- \"files:$PREFIX\" }
+source ./oven.zsh
+words=(\"$@\")
+CURRENT=$#
+PREFIX=\"${words[-1]}\"
+_oven
+")
+  [
+    [["b"], "bake\n"],
+    [["bake", "--kind", ""], "rye\noat\\:thin\noat\\:thick\n"],
+    [["bake", "bread:w"], "bread\\:white\n"],
+    [["show", "some"], "files:some\n"],
+    [["bake", "--from=some"], "files:some\n"]
+  ].each() do |row|
+    words, expected = row
+    ended = Process.run(["zsh", "-f", "try.zsh", "oven"] + words, here)
+    check("zsh: #{words.join(" ")}", expected, ended.stdout() + ended.stderr())
+  end
+end
+
 # The man page.
 page = oven([]).man_page()
 check("man page", [true, true, false], [page.start_with?(".TH \"OVEN\" 1 \"\" \"1.2.0 (0123456)\"\n"), page.include?(".SS \\fBoven bake\\fP <what>... [\\-\\-flags]\n"), page.include?("roast")])
