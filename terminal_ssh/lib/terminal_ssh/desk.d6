@@ -1,0 +1,89 @@
+module TerminalSsh
+  # What sessions, each a process, ask the server's process for: to log, and to count. They talk
+  # over a loopback port, a line of JSON each way, and a token proves a session is the server's.
+  class Desk
+    NAMES = 4096
+
+    def initialize(logger: TerminalLog::Logger)
+      @logger = logger
+      @token = SecureRandom.hex(32)
+      @listener = TCPServer.listen_nonblocking(0, host: "127.0.0.1")
+      # For each name counted: how many it may still have, and when that was.
+      @counts = {}
+    end
+
+    def listener() = @listener
+
+    # What a session needs to reach this.
+    def address() -> String = "#{@listener.port()}:#{@token}"
+
+    def close() = @listener.close()
+
+    def serve_one()
+      conn = @listener.accept()
+      return nil if conn == nil
+      begin
+        text = ""
+        deadline = Time.monotonic() + 1.0
+        while !text.end_with?("\n") && text.length() < 65536
+          left = ((deadline - Time.monotonic()) * 1000).round()
+          return nil if left <= 0 || !IO.poll([conn], [], left)["readable"][0]
+          part = conn.read(65536)
+          return nil if part == nil
+          text = text + part
+        end
+        request = JSON.parse(text)
+        conn.write(JSON.stringify(self.answer(request)) + "\n") if HMAC.verify(@token, "session", request["proof"])
+      rescue problem
+        # A broken request is only that session's loss.
+        @logger.debug("a session's request failed", {"error": problem})
+      ensure
+        conn.close()
+      end
+      nil
+    end
+
+    def answer(request: Hash)
+      case request["do"]
+      when "log"
+        @logger.log(request["level"], TerminalLog.escape(request["message"]), request["fields"])
+        true
+      when "allow" then self.allow?(request["name"], request["rate"].to_f(), request["burst"], Time.monotonic())
+      else false
+      end
+    end
+
+    # A bucket for each name that `rate` fills, a second, up to `burst`.
+    def allow?(name: String, rate: Float, burst: Int, now: Float) -> Bool
+      left, at = @counts[name] || [burst.to_f(), now]
+      left = [left + (now - at) * rate, burst.to_f()].min()
+      # Deleted first, so that the names seen longest ago stay in front.
+      @counts.delete(name)
+      @counts.delete(@counts.keys()[0]) if @counts.length() >= NAMES
+      @counts[name] = [left >= 1.0 ? left - 1.0 : left, now]
+      left >= 1.0
+    end
+  end
+
+  # A session's side of the `Desk`.
+  class DeskLine
+    def initialize(address: String)
+      port, token = address.split(":")
+      @port = port.to_i()
+      @proof = HMAC.sha256(token, "session")
+    end
+
+    # The answer, or nil when the server is gone.
+    def ask(request: Hash)
+      begin
+        conn = TCPSocket.connect("127.0.0.1", @port)
+        conn.write(JSON.stringify(request.merge({"proof": @proof})) + "\n")
+        reply = conn.gets()
+        conn.close()
+        reply == nil ? nil : JSON.parse(reply)
+      rescue problem: IOError
+        nil
+      end
+    end
+  end
+end

@@ -1,0 +1,272 @@
+module TerminalSsh
+  ## Middleware that lets `scp -O` copy files from and to `directory`, and nowhere else: links
+  ## that are in it aren't followed. `scp` needs its `-O` option, for the protocol this speaks.
+  ## Other commands go on to the handler.
+  ##
+  ## `options`:
+  ##
+  ## - `read`: whether clients may copy from it; true unless given.
+  ## - `write`: whether they may copy to it; false unless given.
+  ## - `limit`: the most bytes a file they send may have.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_ssh"
+  ##
+  ## server = TerminalSsh::Server.new({"keys": :any})
+  ## server.use(TerminalSsh.scp("shared", {"write": true, "limit": 10000000}))
+  ## ```
+  def self.scp(directory: String, options: Hash = {})
+    def middleware(session, go_on)
+      return go_on.call() if session.command_name() != "scp"
+      TerminalSsh::Copy.new(session, directory, options).serve(session.command().drop(1))
+    end
+    middleware
+  end
+
+  # Raised for a copy that can't be done; the client sees why.
+  class CopyError < StandardError
+  end
+
+  # One `scp`, in the protocol of the program it's named after: a line for each file or directory,
+  # the bytes, and a zero byte back for each when all is well.
+  class Copy
+    BLOCK = 65536
+
+    def initialize(session, directory: String, options: Hash, input = nil, output = nil)
+      @session = session
+      @root = File.expand_path(directory)
+      @options = options
+      @input = input || STDIN
+      @output = output || STDOUT
+      @rest = ""
+      @recursive = false
+      @times = false
+      @to_directory = false
+    end
+
+    def serve(words: Array)
+      way = nil
+      while !words.empty?() && words[0].start_with?("-")
+        letters = words.shift()
+        break if letters == "--"
+        @recursive = true if letters.include?("r")
+        @times = true if letters.include?("p")
+        @to_directory = true if letters.include?("d")
+        way = :send if letters.include?("f")
+        way = :receive if letters.include?("t")
+      end
+      begin
+        raise TerminalSsh::CopyError.new("this isn't a copy") if way == nil || words.empty?()
+        if way == :send
+          raise TerminalSsh::CopyError.new("copying from here isn't allowed") if @options["read"] == false
+          self.expect_ok()
+          words.each() do |path| self.send_matching(path) end
+        else
+          raise TerminalSsh::CopyError.new("copying to here isn't allowed") if @options["write"] != true
+          raise TerminalSsh::CopyError.new("copy to one place at a time") if words.length() != 1
+          self.receive(words[0])
+        end
+      rescue problem: TerminalSsh::CopyError
+        self.write("\x01scp: #{TerminalLog.escape(problem.message())}\n")
+        @session.exit_with(1)
+      end
+      nil
+    end
+
+    def write(bytes: String)
+      @output.write(bytes)
+      @output.flush()
+    end
+
+    def ok() = self.write("\x00")
+
+    # Up to `n` bytes the client sent, or nil at the end.
+    def some(n: Int)
+      if @rest == ""
+        got = @input.readpartial(BLOCK)
+        return nil if got == nil || got == ""
+        @rest = got
+      end
+      taken = @rest.byteslice(0, n)
+      @rest = @rest.byteslice(taken.bytesize(), @rest.bytesize() - taken.bytesize())
+      taken
+    end
+
+    def line()
+      bytes = ""
+      while bytes.bytesize() < 8192
+        byte = self.some(1)
+        return bytes == "" ? nil : bytes if byte == nil
+        return bytes if byte == "\n"
+        bytes = bytes + byte
+      end
+      raise TerminalSsh::CopyError.new("a line is too long")
+    end
+
+    # Reads the client's answer: a zero byte, or why not.
+    def expect_ok()
+      byte = self.some(1)
+      return nil if byte == "\x00"
+      raise TerminalSsh::CopyError.new(byte == nil ? "the client left" : "the client refused: #{self.line()}")
+    end
+
+    # The full path of what a client calls `path`, which must be under the root with no links on
+    # the way.
+    def inside(path: String) -> String
+      full = @root
+      path.split("/").each() do |part|
+        next if part == "" || part == "." || part == "~"
+        raise TerminalSsh::CopyError.new("no such place: #{path}") if part == ".." || part.include?("\0")
+        full = File.join(full, part)
+        raise TerminalSsh::CopyError.new("no such place: #{path}") if File.symlink?(full)
+      end
+      full
+    end
+
+    def send_matching(path: String)
+      found = [self.inside(path)]
+      if !File.exist?(found[0]) && path.match?(Regexp.new("[*?]"))
+        # Only the last part may be a pattern.
+        folder = File.dirname(found[0])
+        names = File.directory?(folder) ? Dir.glob(File.basename(found[0]), base: folder) : []
+        found = names.map() do |name| File.join(folder, File.basename(name)) end
+        found = found.reject() do |each| File.symlink?(each) end
+      end
+      found = found.select() do |each| File.exist?(each) end
+      raise TerminalSsh::CopyError.new("no such file: #{path}") if found.empty?()
+      found.each() do |each| self.send(each) end
+    end
+
+    def send(path: String)
+      name = path == @root ? "." : File.basename(path)
+      mode = "%04o" % [File.mode(path) & 0o777]
+      if @times
+        at = File.mtime(path).to_i()
+        self.write("T#{at} 0 #{at} 0\n")
+        self.expect_ok()
+      end
+      if File.directory?(path)
+        raise TerminalSsh::CopyError.new("#{name} is a directory: copy it with -r") if !@recursive
+        self.write("D#{mode} 0 #{name}\n")
+        self.expect_ok()
+        Dir.entries(path).sort().each() do |entry|
+          next if entry == "." || entry == ".." || File.symlink?(File.join(path, entry))
+          self.send(File.join(path, entry))
+        end
+        self.write("E\n")
+        return self.expect_ok()
+      end
+      return nil if !File.file?(path)
+      size = File.size(path)
+      self.write("C#{mode} #{size} #{name}\n")
+      self.expect_ok()
+      self.send_bytes(path, size)
+      self.ok()
+      self.expect_ok()
+    end
+
+    def send_bytes(path: String, size: Int)
+      file = File.open(path, "r")
+      begin
+        left = size
+        while left > 0
+          bytes = file.read([left, BLOCK].min())
+          # The size was promised, so a file cut short meanwhile can't be finished.
+          raise IOError.new("#{path} changed while it was read") if bytes == nil || bytes == ""
+          @output.write(bytes)
+          left -= bytes.bytesize()
+        end
+      ensure
+        file.close()
+      end
+    end
+
+    # Takes what the client sends, until it stops, into the place it calls `path`.
+    def receive(path: String)
+      target = self.inside(path)
+      raise TerminalSsh::CopyError.new("not a directory: #{path}") if @to_directory && !File.directory?(target)
+      # The directories entered, each with the time it should have afterwards.
+      folders = []
+      time = nil
+      self.ok()
+      while true
+        line = self.line()
+        break if line == nil
+        kind = line.slice(0, 1)
+        if kind == "T"
+          found = Regexp.new("^T([0-9]+) [0-9]+ [0-9]+ [0-9]+$").match_data(line, 0)
+          raise TerminalSsh::CopyError.new("a time that isn't one") if found == nil
+          time = Time.at(found[1].to_i())
+          self.ok()
+        elsif kind == "E"
+          raise TerminalSsh::CopyError.new("a directory ends that never began") if folders.empty?()
+          folder, at = folders.pop()
+          File.touch(folder, at) if at != nil
+          self.ok()
+        elsif kind == "C" || kind == "D"
+          found = Regexp.new("^[CD]([0-7]{4}) ([0-9]{1,18}) ([^/]+)$").match_data(line, 0)
+          raise TerminalSsh::CopyError.new("a file that isn't one") if found == nil || found[3] == "." || found[3] == ".."
+          place = self.place(folders.empty?() ? target : folders[-1][0], found[3], folders.empty?())
+          mode = found[1].to_i(8) & 0o777
+          if kind == "D"
+            self.make_folder(place, mode)
+            folders.push([place, time])
+            self.ok()
+          else
+            self.receive_file(place, mode, found[2].to_i(), time)
+          end
+          time = nil
+        elsif kind == "\x01" || kind == "\x02"
+          raise TerminalSsh::CopyError.new("the client stopped: #{line.slice(1, line.length() - 1)}")
+        else
+          raise TerminalSsh::CopyError.new("a line that means nothing")
+        end
+      end
+    end
+
+    # Where a file called `name` goes: into a directory, or in place of a name the client gave.
+    def place(target: String, name: String, first: Bool) -> String
+      place = first && !File.directory?(target) ? target : File.join(target, name)
+      raise TerminalSsh::CopyError.new("#{name} is a link here") if File.symlink?(place)
+      raise TerminalSsh::CopyError.new("no such directory") if !File.directory?(File.dirname(place))
+      place
+    end
+
+    def make_folder(place: String, mode: Int)
+      raise TerminalSsh::CopyError.new("a directory needs -r") if !@recursive
+      return nil if File.directory?(place)
+      raise TerminalSsh::CopyError.new("#{File.basename(place)} is a file here") if File.exist?(place)
+      # The server must be able to fill it.
+      Dir.mkdir(place, mode | 0o700)
+    end
+
+    # Writes to one side first, so a copy that breaks off leaves nothing half done.
+    def receive_file(place: String, mode: Int, size: Int, time)
+      limit = @options["limit"]
+      raise TerminalSsh::CopyError.new("#{File.basename(place)} is over #{limit} bytes") if limit != nil && size > limit
+      raise TerminalSsh::CopyError.new("#{File.basename(place)} is a directory here") if File.directory?(place)
+      partial = File.join(File.dirname(place), ".copy-#{SecureRandom.hex(8)}")
+      file = File.open(partial, "w")
+      begin
+        self.ok()
+        left = size
+        while left > 0
+          bytes = self.some([left, BLOCK].min())
+          raise TerminalSsh::CopyError.new("the client left") if bytes == nil
+          file.write(bytes)
+          left -= bytes.bytesize()
+        end
+        file.close()
+        file = nil
+        self.expect_ok()
+        File.chmod(partial, mode)
+        File.touch(partial, time) if time != nil
+        File.rename(partial, place)
+      ensure
+        file.close() if file != nil
+        File.delete(partial)
+      end
+      self.ok()
+    end
+  end
+end

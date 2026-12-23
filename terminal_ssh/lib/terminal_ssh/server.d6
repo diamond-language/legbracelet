@@ -1,0 +1,285 @@
+module TerminalSsh
+  ## An SSH server for one program. It needs OpenSSH's server installed (`openssh-server`), but
+  ## not running, and none of its settings.
+  ##
+  ## | Option | |
+  ## |---|---|
+  ## | `keys` | Who may log in: `:any` for everyone with a key, the path of an `authorized_keys` file, or an Array of public keys. Needed, unless `ca` is given |
+  ## | `ca` | The path of a file of CA public keys: clients whose certificate one of them signed may log in |
+  ## | `port`, `host` | Where to listen: 23234 and `"127.0.0.1"` unless given. `"0.0.0.0"` lets others in |
+  ## | `directory` | Where its host key and configuration live, `.terminal_ssh` unless given. Keep it: clients remember the host key |
+  ## | `idle` | Ends a session after this many seconds without a byte either way |
+  ## | `banner` | Text shown before logging in |
+  ## | `env` | Names of variables that sessions get from the server's environment. Others stay out |
+  ## | `logger` | A `TerminalLog::Logger`; the shared one unless given |
+  ## | `program` | How to start this program, as an Array, where that can't be found out (needed on macOS) |
+  ## | `sshd` | The path of `sshd`, when it isn't in a usual place |
+  class Server
+    OPTIONS = ["keys", "ca", "port", "host", "directory", "idle", "banner", "env", "logger", "program", "sshd"]
+
+    def initialize(options: Hash)
+      strange = options.keys().find() do |name| !OPTIONS.include?(name.to_s()) end
+      raise ArgumentError.new("no server option #{strange}: use #{OPTIONS.join(", ")}") if strange != nil
+      if options["keys"] == nil && options["ca"] == nil
+        raise ArgumentError.new("say who may log in: \"keys\" is :any, a file or an Array of keys")
+      end
+      @options = options
+      @logger = options["logger"] || TerminalLog.default()
+      @middleware = []
+      @handler = nil
+      @stopped = false
+    end
+
+    ## Adds middleware around the handler: a callable that gets the session and one to call to go
+    ## on. The first added is the outermost.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_ssh"
+    ##
+    ## server = TerminalSsh::Server.new({"keys": :any})
+    ## server.use() do |session, go_on|
+    ##   session.say("Welcome")
+    ##   go_on.call()
+    ##   session.say("Goodbye")
+    ## end
+    ## ```
+    def use(middleware = nil, &block)
+      @middleware.push(middleware || block)
+      self
+    end
+
+    ## What a session does. `TerminalSsh.program` makes a handler that runs a terminal program.
+    def handle(handler = nil, &block)
+      @handler = handler || block
+      self
+    end
+
+    ## Serves until SIGINT or SIGTERM, or until `stop`. In the process of a session, which starts at
+    ## the top of your program too, it serves that session and ends the process. So call it last,
+    ## and do what only the server should, such as migrating a database, when `session?()` is
+    ## false.
+    def run()
+      raise ArgumentError.new("a server needs a handler") if @handler == nil
+      if TerminalSsh::Server.session?()
+        exit(self.run_session(TerminalSsh::Session.new(ENV, TerminalSsh::DeskLine.new(ENV[MARKER]))))
+      end
+      self.serve()
+    end
+
+    ## Whether this process was started for a session.
+    def self.session?() -> Bool = ENV[MARKER] != nil
+
+    ## Stops the server. Sessions under way go on until they end.
+    def stop()
+      @stopped = true
+      nil
+    end
+
+    # Runs the middleware and the handler, and returns the status. An error is logged; the client
+    # learns only that there was one.
+    def run_session(session: TerminalSsh::Session) -> Int
+      begin
+        self.go_on(session, 0)
+      rescue problem
+        message = problem.is_a?(StandardError) ? problem.message() : problem.to_s()
+        fields = {"error": message, "address": session.address()}
+        fields["at"] = problem.backtrace().first() if problem.is_a?(StandardError) && problem.backtrace() != nil
+        session.log(:error, "a session failed", fields)
+        session.refuse("Something went wrong.")
+      end
+      STDOUT.flush()
+      session.status()
+    end
+
+    def go_on(session: TerminalSsh::Session, index: Int)
+      return @handler.call(session) if index >= @middleware.length()
+      closure following()
+        self.go_on(session, index + 1)
+      end
+      @middleware[index].call(session, following)
+    end
+
+    def port() -> Int = @options["port"] || 23234
+    def host() -> String = @options["host"] || "127.0.0.1"
+    def directory() -> String = File.expand_path(@options["directory"] || ".terminal_ssh")
+
+    # A path or word as a value in sshd's configuration.
+    def self.setting(text: String) -> String
+      raise ArgumentError.new("sshd can't take #{text.inspect()}") if text.match?(Regexp.new("[\"\\\\\\x00-\\x1f]"))
+      "\"#{text}\""
+    end
+
+    def self.find(paths: Array, what: String) -> String
+      found = paths.find() do |path| File.exist?(path) end
+      raise IOError.new("#{what} isn't installed (looked for #{paths.join(", ")})") if found == nil
+      found
+    end
+
+    # The words that start this program again.
+    def program() -> Array
+      return @options["program"] if @options["program"] != nil
+      own = Process.executable()
+      if own == nil || !File.exist?("/proc/self/cmdline")
+        raise ArgumentError.new("the server can't tell how it was started: give it \"program\", such as [\"d6\", \"app.d6\"]")
+      end
+      words = File.read("/proc/self/cmdline").split("\0", -1)
+      # The text ends with a separator.
+      [own] + words.slice(1, words.length() - 2)
+    end
+
+    # Writes the host key, the script that starts a session, and sshd's configuration. Returns the
+    # path of the last.
+    def prepare(desk: TerminalSsh::Desk) -> String
+      directory = self.directory()
+      Dir.mkdir_p(directory, 0o700)
+      File.chmod(directory, 0o700)
+      host_key = File.join(directory, "host_key")
+      if !File.exist?(host_key)
+        made = Process.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", host_key])
+        raise IOError.new("no host key: #{made.stderr().strip()}") unless made.success?()
+      end
+
+      start = File.join(directory, "session-#{self.port()}")
+      lines = ["#!/bin/sh", "cd #{TerminalSsh.quote(Dir.pwd())} || exit 1", "export #{MARKER}=#{TerminalSsh.quote(desk.address())}"]
+      (@options["env"] || []).each() do |name|
+        raise ArgumentError.new("not a variable's name: #{name}") unless name.match?(Regexp.new("^[A-Za-z_][A-Za-z0-9_]*$"))
+        lines.push("export #{name}=#{TerminalSsh.quote(ENV[name])}") if ENV[name] != nil
+      end
+      # Ctrl-Z would stop the session, and there's no shell to carry it on.
+      lines.push("trap '' TSTP")
+      # Kept for `pass_to`, whose programs get these as their own.
+      lines.push("exec 3<&0 4>&1 5>&2")
+      words = self.program().map() do |word| TerminalSsh.quote(word) end
+      lines.push("exec #{words.join(" ")}")
+      self.write_private(start, lines.join("\n") + "\n", 0o700)
+
+      config = File.join(directory, "sshd_config-#{self.port()}")
+      self.write_private(config, self.configuration(host_key, start).join("\n") + "\n", 0o600)
+      config
+    end
+
+    # Writes a file that others never could read, not even while it's new.
+    def write_private(path: String, text: String, mode: Int)
+      File.delete(path)
+      File.write(path, "")
+      File.chmod(path, mode)
+      File.write(path, text)
+    end
+
+    def configuration(host_key: String, start: String) -> Array
+      directory = self.directory()
+      lines = [
+        "Port #{self.port()}",
+        "ListenAddress #{TerminalSsh::Server.setting(self.host())}",
+        "HostKey #{TerminalSsh::Server.setting(host_key)}",
+        "PidFile none",
+        # A session is this program and nothing else.
+        "ForceCommand #{TerminalSsh.quote(start)}",
+        "DisableForwarding yes",
+        "PermitTunnel no",
+        "PermitUserRC no",
+        "PermitUserEnvironment no",
+        "AcceptEnv LANG LC_* COLORTERM NO_COLOR GIT_PROTOCOL",
+        "ExposeAuthInfo yes",
+        "PrintMotd no",
+        "PrintLastLog no",
+        # Keys only.
+        "AuthenticationMethods publickey",
+        "PasswordAuthentication no",
+        "KbdInteractiveAuthentication no",
+        "UsePAM no",
+        "LoginGraceTime 30",
+        # The files below are the server's own, wherever they are.
+        "StrictModes no",
+        # Notices a client that vanished.
+        "ClientAliveInterval 30",
+        "ClientAliveCountMax 4"
+      ]
+      lines = lines + self.who_may_log_in(directory)
+      lines.push("ChannelTimeout session=#{@options["idle"].to_i()}") if @options["idle"] != nil
+      if @options["banner"] != nil
+        path = File.join(directory, "banner-#{self.port()}")
+        self.write_private(path, @options["banner"].chomp() + "\n", 0o600)
+        lines.push("Banner #{TerminalSsh::Server.setting(path)}")
+      end
+      lines
+    end
+
+    def who_may_log_in(directory: String) -> Array
+      lines = []
+      if @options["ca"] != nil
+        lines.push("TrustedUserCAKeys #{TerminalSsh::Server.setting(self.readable(@options["ca"]))}")
+      end
+      keys = @options["keys"]
+      if keys == :any
+        # Asked which keys may log in, sshd's helper repeats the one it was asked about.
+        echo = TerminalSsh::Server.find(["/usr/bin/echo", "/bin/echo"], "echo")
+        lines.push("AuthorizedKeysFile none")
+        lines.push("AuthorizedKeysCommand #{echo} %t %k")
+        lines.push("AuthorizedKeysCommandUser #{TerminalSsh::Server.setting(self.account())}")
+      elsif keys.is_a?(Array)
+        path = File.join(directory, "keys-#{self.port()}")
+        text = keys.map() do |key| (key.is_a?(TerminalSsh::Key) ? key : TerminalSsh::Key.new(key)).to_s() end
+        self.write_private(path, text.join("\n") + "\n", 0o600)
+        lines.push("AuthorizedKeysFile #{TerminalSsh::Server.setting(path)}")
+      else
+        lines.push("AuthorizedKeysFile #{keys == nil ? "none" : TerminalSsh::Server.setting(self.readable(keys))}")
+      end
+      lines
+    end
+
+    # The full path of a file that must be there: sshd would only refuse everyone.
+    def readable(path: String) -> String
+      full = File.expand_path(path)
+      raise IOError.new("no file #{full}") unless File.file?(full)
+      # sshd fills in % itself.
+      full.gsub("%", "%%")
+    end
+
+    def account() -> String = Process.run(["id", "-un"]).stdout().strip()
+
+    def serve()
+      sshd = @options["sshd"] || TerminalSsh::Server.find(["/usr/sbin/sshd", "/usr/bin/sshd", "/usr/local/sbin/sshd", "/opt/homebrew/sbin/sshd"], "sshd")
+      desk = TerminalSsh::Desk.new(@logger)
+      config = self.prepare(desk)
+      child = Process.spawn([sshd, "-D", "-e", "-f", config], {"process_group": true})
+      closure halt()
+        self.stop()
+      end
+      Signal.trap("INT", halt)
+      Signal.trap("TERM", halt)
+      begin
+        self.watch(child, desk)
+      ensure
+        child.terminate() if child.running?()
+        child.wait()
+        desk.close()
+      end
+      nil
+    end
+
+    # Answers sessions and logs what sshd says, until told to stop.
+    def watch(child, desk: TerminalSsh::Desk)
+      said = []
+      ready = false
+      while !@stopped
+        seen = IO.poll([desk.listener(), child.stderr()], [], 250)["readable"]
+        desk.serve_one() if seen[0]
+        next if !seen[1]
+        line = child.stderr().gets()
+        if line == nil
+          # Only the end of sshd closes this.
+          raise IOError.new("sshd stopped: #{said.last(3).join("; ")}")
+        end
+        line = line.strip()
+        if !ready && line.start_with?("Server listening on")
+          ready = true
+          @logger.info("listening", {"host": self.host(), "port": self.port()})
+        end
+        said = said.last(9) + [line]
+        # A note on every connection, about builds with PAM.
+        @logger.debug(TerminalLog.escape(line)) unless line.include?("'UsePAM no' is not supported")
+      end
+    end
+  end
+end

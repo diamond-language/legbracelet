@@ -22,15 +22,15 @@
     },
     {
       "archive": "terminal_program.tar",
-      "code_sha256": "00310024d85292eb5507b6e3109c90af46bd05bb8b6151a1d04a709a1644bd82",
+      "code_sha256": "797b35fdb0dd2345188ed3f998fc3e67f428847170632128297c8c70940ae27d",
       "dependencies": {
         "terminal": "^0.3.0",
         "terminal_paint": "^0.2.0"
       },
       "name": "terminal_program",
-      "sha256": "ac910a8abdeb88b8610f53188c9936220309e832be6d706c9d48c512819e63d6",
-      "size": 101888,
-      "version": "0.3.2"
+      "sha256": "8600263131ccc722333fe81e74e65f74f012f12225a8f02900ba65ac3d8e9320",
+      "size": 102400,
+      "version": "0.3.3"
     },
     {
       "archive": "terminal_motion.tar",
@@ -70,14 +70,14 @@
     },
     {
       "archive": "terminal_log.tar",
-      "code_sha256": "cac76271e586efd1628395078b4d6cad6cc0204cb1ad408698ef53c44cab81aa",
+      "code_sha256": "1e4a3e3ba02e76f7c141e59a3c8476cefb693f7a865f94ecef90992cb195296b",
       "dependencies": {
         "terminal_paint": "^0.2.1"
       },
       "name": "terminal_log",
-      "sha256": "1c2878863bc108fa0141e76b02cdcc751efc933319cc4a3c9b48f0dab9306424",
+      "sha256": "1b3cc22926a218c9eb61137bb5703162880e45079ebde2b2b3a0e27f3551f8d4",
       "size": 30208,
-      "version": "0.1.0"
+      "version": "0.1.1"
     },
     {
       "archive": "terminal_markdown.tar",
@@ -89,6 +89,18 @@
       "sha256": "851017bc6c288d29e4d95fb6d55e450b3274de4c6ad4093e089bc6f41f398eea",
       "size": 100864,
       "version": "0.2.0"
+    },
+    {
+      "archive": "terminal_ssh.tar",
+      "code_sha256": "63162e33804fb7d306db4fd783135db1cc7b202d436da9606a1e784504fcf7e3",
+      "dependencies": {
+        "terminal_log": "^0.1.1",
+        "terminal_program": "^0.3.3"
+      },
+      "name": "terminal_ssh",
+      "sha256": "9c6f30dabfc81ffddeea96c96ce089faef651a32ccc7c6bb99968e76ecb9abd2",
+      "size": 56832,
+      "version": "0.1.0"
     }
   ],
   "format": 1

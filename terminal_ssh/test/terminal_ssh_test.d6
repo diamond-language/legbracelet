@@ -1,0 +1,288 @@
+# Tests for the terminal_ssh cut. `bash test.sh` runs them in a project with the local cuts
+# installed. They start a real server on a loopback port and use OpenSSH's own clients.
+
+require_cut "terminal_ssh"
+
+STATS = {"checks" => 0, "failures" => 0}
+
+def check(name: String, expected, actual)
+  STATS["checks"] += 1
+  return if actual == expected
+  STATS["failures"] += 1
+  puts("FAIL #{name}")
+  puts("  expected: #{expected.inspect().slice(0, 400)}")
+  puts("  actual:   #{actual.inspect().slice(0, 400)}")
+end
+
+def refuses(&block)
+  begin
+    yield()
+    nil
+  rescue problem
+    problem.is_a?(StandardError) ? problem.message() : problem
+  end
+end
+
+# Words, keys and names.
+check("words", ["a b", "c\"d", "e f", "", "g\\h"], TerminalSsh.words(" 'a b' \"c\\\"d\"  e\\ f '' \"g\\h\" "))
+check("quotes come back", ["it's $x", "a\nb"], TerminalSsh.words(TerminalSsh.quote("it's $x") + " " + TerminalSsh.quote("a\nb")))
+check("not a key", true, refuses() do TerminalSsh::Key.new("hello") end != nil)
+[["/a.git/", "a.git"], ["a/b", "a/b"], ["a/b/c", nil], ["../a", nil], ["a/..", nil], ["-a", nil], [".git", nil], ["", nil], ["a b", nil]].each() do |row|
+  check("repository #{row[0]}", row[1], TerminalSsh.repository_name(row[0]))
+end
+
+File.write("some.pub", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGoOx9hyZq40Gfc3yUcG40hf9AGfFEtfazOVGdwvGDHD x")
+shown = Process.run(["ssh-keygen", "-l", "-f", "some.pub"]).stdout().split(" ")[1]
+check("a fingerprint like ssh-keygen's", shown, TerminalSsh::Key.new(File.read("some.pub")).fingerprint())
+
+# Counting.
+desk = TerminalSsh::Desk.new(TerminalLog::Logger.new(STDOUT).level(:off))
+asked = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0].map() do |now| desk.allow?("a", 1.0, 2, now) end
+check("a limit", [true, true, false, false, true, false], asked)
+check("each name has its own", true, desk.allow?("b", 1.0, 2, 1.0))
+desk.close()
+
+# Settings.
+check("who may log in must be said", true, refuses() do TerminalSsh::Server.new({}) end.include?("who may log in"))
+check("options are checked", true, refuses() do TerminalSsh::Server.new({"keys": :any, "prot": 1}) end.include?("no server option prot"))
+check("no newlines in settings", true, refuses() do TerminalSsh::Server.setting("a\nPermitRootLogin yes") end != nil)
+
+HERE = Dir.pwd()
+D6 = ENV["DIAMOND_BIN"] || "d6"
+
+APP = "require_cut \"terminal_ssh\"
+class Hello
+  def initialize(name: String)
+    @name = name
+    @size = \"\"
+  end
+  def init() = nil
+  def update(msg)
+    @size = \"\#{msg.width()}x\#{msg.height()}\" if msg.is_a?(TerminalProgram::WindowSizeMsg)
+    return [self, TerminalProgram.quit()] if msg.is_a?(TerminalProgram::KeyMsg) && msg.key() == \"q\"
+    return [self, TerminalProgram.suspend()] if msg.is_a?(TerminalProgram::KeyMsg) && msg.key() == \"ctrl-z\"
+    [self, nil]
+  end
+  def view() = \"Hello \#{@name} at \#{@size}\"
+end
+log = TerminalLog::Logger.new(File.open(\"server.log\", \"a\")).level(:debug) unless TerminalSsh::Server.session?()
+settings = JSON.parse(File.read(\"settings.json\"))
+settings[\"keys\"] = :any if settings[\"keys\"] == \"any\"
+settings[\"logger\"] = log if log != nil
+server = TerminalSsh::Server.new(settings)
+server.use(TerminalSsh.logging())
+server.use(TerminalSsh.rate_limit(1, 3)) if File.exist?(\"limited\")
+def access(name, session) = name == \"private\" ? :none : (name == \"readonly\" ? :read : :write)
+def pushed(name, session) = session.log(:info, \"pushed\", {\"name\": name})
+server.use(TerminalSsh.git(\"repositories\", access, {\"pushed\": pushed}))
+server.use(TerminalSsh.scp(\"shared\", {\"write\": true, \"limit\": 5000000}))
+server.use(TerminalSsh.commands(\"who\", \"fail\", \"status\", \"cat\", \"secret\", \"bye\"))
+server.use() do |session, go_on|
+  go_on.call()
+  session.say(\"after\") if session.command() == [\"bye\"]
+end
+app = TerminalSsh.program() do |session| Hello.new(session.user()) end
+server.handle() do |session|
+  words = session.command()
+  case session.command_name()
+  when \"who\" then session.say([session.key().to_s(), session.address(), session.terminal?(), session.size().inspect(), words.drop(1).inspect()].join(\"|\"))
+  when \"fail\" then raise \"a secret reason\"
+  when \"status\" then session.exit_with(7)
+  when \"cat\" then session.exit_with(session.pass_to([\"cat\"]))
+  when \"secret\" then session.say(\"\#{session.env(\"PASSED\")},\#{session.env(\"KEPT\")}\")
+  when \"bye\" then session.warn(\"bye\")
+  else app.call(session)
+  end
+end
+server.run()
+"
+
+# None of these should take long: a hang is a failure.
+def run(argv: Array, options: Hash = {}) -> ProcessResult = Process.run(["timeout", "15"] + argv, options)
+
+["client", "stranger"].each() do |name|
+  run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", name]) unless File.exist?(name)
+end
+run(["chmod", "600", "client", "stranger"])
+CLIENT = File.read("client.pub").strip()
+File.write("app.d6", APP)
+Dir.mkdir_p("shared")
+
+# A port that's free now.
+def free_port() -> Int
+  listener = TCPServer.listen(0, host: "127.0.0.1")
+  port = listener.port()
+  listener.close()
+  port
+end
+
+# A server with `settings`, once it listens.
+class Running
+  def initialize(settings: Hash)
+    @port = free_port()
+    @settings = {"port": @port, "directory": "state dir"}.merge(settings)
+    File.write("settings.json", JSON.stringify(@settings))
+    File.delete("server.log")
+    @child = Process.spawn([D6, "app.d6"], {"env": {"PASSED": "it's in", "KEPT": "out"}, "stderr": "server.err", "stdout": "server.out"})
+    tries = 0
+    while !(File.exist?("server.log") && File.read("server.log").include?("listening"))
+      tries += 1
+      raise "the server didn't start: #{File.read("server.err")}" if tries > 200 || !@child.running?()
+      sleep(0.05)
+    end
+  end
+
+  def options(key: String = "client") -> Array
+    ["-F", "none", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR",
+     "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10"]
+  end
+
+  def ssh(words: Array, options: Hash = {}, extra: Array = [], key: String = "client") -> Array
+    ended = run(["ssh", "-p", @port.to_s()] + extra + self.options(key) + ["127.0.0.1"] + words, options)
+    [ended.exit_code(), ended.stdout(), ended.stderr()]
+  end
+
+  def scp(from: String, to: String, *extra) -> Array
+    ended = run(["scp", "-O", "-P", @port.to_s()] + self.options() + extra + [from, to])
+    [ended.exit_code(), ended.stderr()]
+  end
+
+  def git(*words) -> Array
+    ssh = (["ssh"] + self.options(File.join(HERE, "client"))).map() do |word| TerminalSsh.quote(word) end.join(" ")
+    same = {"GIT_SSH_COMMAND": ssh, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@example.com", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example.com"}
+    ended = run(["git"] + words, {"env": same})
+    [ended.exit_code(), ended.stdout() + ended.stderr()]
+  end
+
+  def url(name: String) -> String = "ssh://127.0.0.1:#{@port}/#{name}"
+  def port() -> Int = @port
+  def log() -> String = File.read("server.log")
+
+  def stop() -> Int
+    @child.terminate()
+    @child.wait()
+  end
+end
+
+server = Running.new({"keys": "any", "env": ["PASSED"], "banner": "Mind the gap"})
+
+# Sessions.
+check("a session", [0, "#{CLIENT}|127.0.0.1|false|nil|[\"a b\", \"c\"]\n", ""], server.ssh(["who", "'a b'", "c"]))
+check("anyone's key", true, server.ssh(["who"], {}, [], "stranger")[1].start_with?(File.read("stranger.pub").strip() + "|"))
+check("a status", [7, "", ""], server.ssh(["status"]))
+check("standard error, and middleware after", [0, "after\n", "bye\n"], server.ssh(["bye"]))
+check("an error stays here", [1, "", "Something went wrong.\n"], server.ssh(["fail"]))
+check("and is logged", true, server.log().include?("ERROR a session failed error=\"a secret reason\" address=127.0.0.1"))
+check("a command that isn't allowed", [1, "", "Command is not allowed: rm\n"], server.ssh(["rm", "-rf", "x"]))
+check("no shell", [1, "", "Command is not allowed: ;\n"], server.ssh(["';'", "touch", "hacked"]))
+check("a program needs a terminal", [1, "", "This needs a terminal: connect without a command, or with ssh -t.\n"], server.ssh([]))
+check("only named variables pass", "it's in,nil\n", server.ssh(["secret"], {"env": {"KEPT": "sent"}}, ["-o", "SendEnv=KEPT"])[1])
+check("a client can't pose as the server", 7, server.ssh(["status"], {"env": {"TERMINAL_SSH_SESSION": "1:x"}}, ["-o", "SendEnv=TERMINAL_SSH_SESSION"])[0])
+binary = (0..255).to_a().pack("C*") * 400
+check("bytes pass through", binary, server.ssh(["cat"], {"stdin": binary})[1])
+check("a banner", true, server.ssh(["status"], {}, ["-o", "LogLevel=INFO"])[2].include?("Mind the gap"))
+check("no forwarding", true, server.ssh(["status"], {}, ["-o", "ExitOnForwardFailure=yes", "-R", "0:127.0.0.1:1"])[0] != 7)
+check("logged", true, server.log().include?("INFO  connect address=127.0.0.1") && server.log().include?("command=\"who a b c\"") && server.log().include?("INFO  disconnect"))
+
+# A terminal program. This client's terminal has no size, and there's nothing to suspend to,
+# neither before the program reads keys nor after.
+user = run(["id", "-un"]).stdout().strip()
+keys = "printf '\\032'; sleep 1; printf '\\032'; sleep 0.3; printf q"
+client = (["ssh", "-tt", "-p", server.port().to_s()] + server.options() + ["127.0.0.1"]).map() do |word| TerminalSsh.quote(word) end
+shown = run(["sh", "-c", "(#{keys}) | #{client.join(" ")}"], {"env": {"TERM": "xterm-256color"}})
+check("a terminal program", [0, true], [shown.exit_code(), shown.stdout().include?("Hello #{user} at 80x24")])
+
+# scp.
+Dir.delete_tree("tree back")
+File.write("one.bin", binary * 20)
+Dir.mkdir_p("tree/deep")
+File.write("tree/a.txt", "a")
+File.write("tree/deep/b.txt", "b")
+File.write("tree/empty", "")
+File.touch("one.bin", Time.at(1500000000))
+check("copy to", [0, ""], server.scp("one.bin", "127.0.0.1:two.bin", "-p"))
+check("it's the same", [File.sha256("one.bin"), 1500000000], [File.sha256("shared/two.bin"), File.mtime("shared/two.bin").to_i()])
+check("copy back", [0, ""], server.scp("127.0.0.1:two.bin", "back.bin"))
+check("the same again", File.sha256("one.bin"), File.sha256("back.bin"))
+check("a tree", [0, ""], server.scp("tree", "127.0.0.1:", "-r"))
+check("a tree back", [0, ""], server.scp("127.0.0.1:tree", "tree back", "-r"))
+check("trees are the same", "", run(["diff", "-r", "tree", "tree back"]).stdout())
+check("several", [0, ""], server.scp("127.0.0.1:tree/*.txt", "."))
+check("a pattern", "a", File.read("a.txt"))
+File.write("outside", "private")
+run(["ln", "-sfn", HERE, "shared/link"])
+["../outside", "link/outside", "/../outside", "nope"].each() do |path|
+  check("not #{path}", 1, server.scp("127.0.0.1:#{path}", "stolen")[0])
+end
+check("nothing stolen", false, File.exist?("stolen"))
+check("not through a link", 1, server.scp("one.bin", "127.0.0.1:link/planted")[0])
+check("nothing planted", false, File.exist?("planted"))
+run(["sh", "-c", "head -c 5000001 /dev/zero > big"])
+refused = server.scp("big", "127.0.0.1:big")
+check("too big", [1, true, false], [refused[0], refused[1].include?("big is over 5000000 bytes"), File.exist?("shared/big")])
+leftovers = Dir.entries("shared").select() do |name| name.start_with?(".copy") end
+check("no leftovers", [], leftovers)
+# A client that lies about names.
+sent = server.ssh(["scp", "-t", "."], {"stdin": "C0644 1 ../evil\nx\x00"})
+check("names can't climb", [1, false], [sent[0], File.exist?("evil")])
+
+# Git.
+run(["rm", "-rf", "work", "clone", "repositories"])
+server.git("init", "-q", "-b", "trunk", "work")
+File.write("work/file", binary)
+server.git("-C", "work", "add", "file")
+server.git("-C", "work", "commit", "-q", "-m", "one")
+check("push makes a repository", 0, server.git("-C", "work", "push", "-q", server.url("team/notes"), "trunk")[0])
+check("pushed is called", true, server.log().include?("INFO  pushed name=team/notes"))
+check("clone", 0, server.git("clone", "-q", server.url("team/notes"), "clone")[0])
+check("cloned the branch", File.sha256("work/file"), File.sha256("clone/file"))
+check("no such repository", true, server.git("clone", server.url("nope"), "x")[1].include?("no repository nope"))
+check("private", true, server.git("clone", server.url("private"), "x")[1].include?("not authorized"))
+check("read only", true, server.git("-C", "work", "push", server.url("readonly"), "trunk")[1].include?("not authorized"))
+check("not made", false, File.exist?("repositories/readonly"))
+
+# Private files, and stopping.
+modes = ["state dir", "state dir/host_key"].map() do |path| File.mode(path) & 0o077 end
+check("the state is private", [0, 0], modes)
+host_key = File.read("state dir/host_key.pub")
+check("stops", 0, server.stop())
+check("is stopped", 255, server.ssh(["status"])[0])
+
+# Only some keys, a limit, and the same host key as before.
+File.write("allowed", "# friends\n#{CLIENT} me\n")
+File.write("limited", "")
+server = Running.new({"keys": "allowed"})
+check("the host key stays", host_key, File.read("state dir/host_key.pub"))
+check("a stranger", 255, server.ssh(["status"], {}, [], "stranger")[0])
+check("a limit", [7, 7, 7, 1], (1..4).to_a().map() do |n| server.ssh(["status"])[0] end)
+server.stop()
+File.delete("limited")
+
+# A list of keys, and certificates.
+server = Running.new({"keys": [CLIENT]})
+check("keys as a list", [7, 255], ["client", "stranger"].map() do |key| server.ssh(["status"], {}, [], key)[0] end)
+server.stop()
+run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", "ca"]) unless File.exist?("ca")
+run(["ssh-keygen", "-q", "-s", "ca", "-I", "friend", "-n", run(["id", "-un"]).stdout().strip(), "stranger.pub"])
+server = Running.new({"ca": "ca.pub"})
+check("certificates", [255, 7], ["client", "stranger"].map() do |key| server.ssh(["status"], {}, [], key)[0] end)
+server.stop()
+
+# An idle session ends: this one would take ten seconds.
+server = Running.new({"keys": "any", "idle": 1})
+began = Time.monotonic()
+client = (["ssh", "-p", server.port().to_s()] + server.options() + ["127.0.0.1", "cat"]).map() do |word| TerminalSsh.quote(word) end
+ended = run(["sh", "-c", "exec 3<&-; mkfifo quiet 2>/dev/null; sleep 10 > quiet & #{client.join(" ")} < quiet; kill $!"])
+check("idle", true, Time.monotonic() - began < 8.0)
+server.stop()
+
+# A port in use is an error, with sshd's reason.
+taken = TCPServer.listen(0, host: "127.0.0.1")
+File.write("settings.json", JSON.stringify({"keys": "any", "port": taken.port()}))
+ended = run([D6, "app.d6"])
+check("a port in use", [true, true], [ended.exit_code() != 0, ended.stderr().include?("Address already in use")])
+taken.close()
+
+puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
+exit(STATS["failures"] == 0 ? 0 : 1)

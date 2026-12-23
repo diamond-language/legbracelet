@@ -1,0 +1,84 @@
+require_cut "terminal_log"
+require_cut "terminal_program"
+
+## Terminal programs over SSH: people run `ssh -p 23234 you@example.com` and are in your
+## program, with nothing to install. A port of the design of Charm's Wish.
+##
+## <!-- doc-check: skip -->
+## ```ruby
+## require_cut "terminal_ssh"
+##
+## server = TerminalSsh::Server.new({"keys": :any, "host": "0.0.0.0"})
+## server.use(TerminalSsh.logging())
+## server.handle() do |session|
+##   session.say("Hello, #{session.key().fingerprint()}")
+## end
+## server.run()
+## ```
+##
+## OpenSSH's own `sshd` does the SSH: the server starts one with a configuration of its own, as
+## the account you run it with, and that starts this program again for each session. So a session
+## is a process: it shares no variables with the others, and a crash ends only itself. And
+## clients log in with the name of the account the server runs under.
+module TerminalSsh
+  # What tells the program that it was started for a session.
+  MARKER = "TERMINAL_SSH_SESSION"
+
+  ## `text` as one word for a shell.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_ssh"
+  ##
+  ## TerminalSsh.quote("it's")   # => "'it'\\''s'"
+  ## ```
+  def self.quote(text: String) -> String = "'" + text.split("'", -1).join("'\\''") + "'"
+
+  ## The words of a command as a shell would split them: quotes and backslashes keep spaces, and
+  ## nothing is expanded. An unfinished quote ends with the line.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_ssh"
+  ##
+  ## TerminalSsh.words("git-upload-pack 'my repo'")   # => ["git-upload-pack", "my repo"]
+  ## ```
+  def self.words(command: String) -> Array[String]
+    words = []
+    # Nil between words, so that '' is a word.
+    word = nil
+    quote = ""
+    escaped = false
+    command.chars().each() do |char|
+      if escaped
+        # Inside double quotes a backslash escapes only these.
+        word = (word || "") + (quote == "\"" && !["\"", "\\", "$", "`"].include?(char) ? "\\" + char : char)
+        escaped = false
+      elsif char == "\\" && quote != "'"
+        escaped = true
+      elsif quote != ""
+        if char == quote
+          quote = ""
+        else
+          word = (word || "") + char
+        end
+      elsif char == "'" || char == "\""
+        quote = char
+        word = word || ""
+      elsif char == " " || char == "\t" || char == "\n"
+        words.push(word) if word != nil
+        word = nil
+      else
+        word = (word || "") + char
+      end
+    end
+    words.push(word) if word != nil
+    words
+  end
+end
+
+require "./terminal_ssh/key"
+require "./terminal_ssh/session"
+require "./terminal_ssh/desk"
+require "./terminal_ssh/server"
+require "./terminal_ssh/middleware"
+require "./terminal_ssh/git"
+require "./terminal_ssh/scp"

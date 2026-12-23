@@ -1,0 +1,104 @@
+module TerminalSsh
+  ## One client's session. The program's standard input and output are the client's, so `puts`,
+  ## `STDIN` and a `TerminalProgram::Program` reach them as they would a terminal.
+  class Session
+    def initialize(env: Hash, desk)
+      @env = env
+      @desk = desk
+      @status = 0
+      @key = nil
+      @started = Time.monotonic()
+      auth = env["SSH_USER_AUTH"]
+      if auth != nil && File.exist?(auth)
+        line = File.read(auth).split("\n").find() do |each| each.start_with?("publickey ") end
+        @key = TerminalSsh::Key.new(line.slice(10, line.length() - 10)) if line != nil
+      end
+    end
+
+    ## The account the client logged in as, which is the server's.
+    def user() -> String = @env["USER"] || @env["LOGNAME"] || ""
+
+    ## The client's IP address.
+    def address() -> String = (@env["SSH_CONNECTION"] || "").split(" ").first() || ""
+
+    ## The key the client logged in with: who they are, if you let anyone in. For a client with a
+    ## certificate, it's the certificate.
+    def key() = @key
+
+    ## The command the client gave after the host, as words; empty for none.
+    def command() -> Array[String] = TerminalSsh.words(@env["SSH_ORIGINAL_COMMAND"] || "")
+
+    ## The command's first word, or nil when the client gave none.
+    def command_name()
+      words = self.command()
+      words.empty?() ? nil : words[0]
+    end
+
+    ## Whether the client has a terminal: it gave no command, or `ssh -t`.
+    def terminal?() -> Bool = @env["SSH_TTY"] != nil && @env["SSH_TTY"] != ""
+
+    ## The kind of terminal, such as `xterm-256color`; empty without one.
+    def term() -> String = self.terminal?() ? @env["TERM"] || "" : ""
+
+    ## The terminal's `[columns, rows]`, or nil without one, or when the client didn't say.
+    def size()
+      return nil if !self.terminal?()
+      size = STDOUT.winsize()
+      size == nil || size[0] < 1 || size[1] < 1 ? nil : [size[1], size[0]]
+    end
+
+    ## A variable from the session's environment: one the server passed on (its `env` option) or one
+    ## the client may set (`LANG`, `LC_*`, `COLORTERM`, `NO_COLOR` and `GIT_PROTOCOL`).
+    def env(name: String) = @env[name]
+
+    ## Seconds since the session began.
+    def elapsed() -> Float = Time.monotonic() - @started
+
+    ## Writes a line to the client.
+    def say(text = "")
+      STDOUT.write(text.to_s() + "\n")
+      STDOUT.flush()
+    end
+
+    ## Writes a line to the client's standard error.
+    def warn(text)
+      STDERR.write(text.to_s() + "\n")
+      STDERR.flush()
+    end
+
+    ## Writes `text` to the client's standard error and makes the session's status `status`. A
+    ## middleware that refuses a session calls this and doesn't go on.
+    def refuse(text, status: Int = 1)
+      self.warn(text)
+      @status = status
+      nil
+    end
+
+    ## Sets the status the client's `ssh` exits with. Prefer it to `exit`, which would skip what
+    ## middleware does after.
+    def exit_with(status: Int)
+      @status = status
+      nil
+    end
+
+    def status() -> Int = @status
+
+    ## Logs a message with the server's logger, at `level`. Standard error would go to the client.
+    def log(level, message, fields: Hash = {})
+      @desk.ask({"do": "log", "level": level.to_s(), "message": message.to_s(), "fields": TerminalLog.json_of(fields)})
+      nil
+    end
+
+    ## Whether another session for `name` keeps within `per_minute`, counting for the whole server.
+    ## `burst` may come at once. `rate_limit` uses this.
+    def within_limit?(name: String, per_minute, burst: Int) -> Bool
+      @desk.ask({"do": "allow", "name": name, "rate": per_minute.to_f() / 60.0, "burst": burst}) == true
+    end
+
+    ## Runs another program with the client's input and output as its own, and returns its status.
+    ## No shell reads `argv`.
+    def pass_to(argv: Array, options: Hash = {}) -> Int
+      Process.spawn(["sh", "-c", "exec \"$@\" <&3 >&4 2>&5", "sh"] + argv, options).wait()
+    end
+  end
+end

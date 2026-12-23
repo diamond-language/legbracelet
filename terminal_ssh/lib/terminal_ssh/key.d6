@@ -1,0 +1,35 @@
+module TerminalSsh
+  ## A public key a client proved it has.
+  class Key
+    ## Reads a key as `authorized_keys` has it, `ssh-ed25519 AAAA...`, with or without a comment.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_ssh"
+    ##
+    ## line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGoOx9hyZq40Gfc3yUcG40hf9AGfFEtfazOVGdwvGDHD ada"
+    ## key = TerminalSsh::Key.new(line)
+    ## key.type()          # => "ssh-ed25519"
+    ## key.fingerprint()   # => "SHA256:/tUIlsEwp0EGyYt6uoI8X/u9aLtWOi8sDaYJRkIozG0"
+    ## ```
+    def initialize(line: String)
+      parts = line.strip().split(" ")
+      raise ArgumentError.new("not a public key: #{line.inspect()}") unless parts.length() >= 2 && parts[1].match?(Regexp.new("^[A-Za-z0-9+/]+=*$"))
+      @type = parts[0]
+      @data = parts[1]
+    end
+
+    attr type, data
+
+    ## The key as `authorized_keys` has it, without a comment: what to store to know someone by.
+    def to_s() -> String = "#{@type} #{@data}"
+
+    ## Its fingerprint, as `ssh-keygen -l` shows it.
+    def fingerprint() -> String
+      digest = Digest.sha256(Base64.decode(@data))
+      bytes = (0..31).to_a().map() do |index| digest.slice(index * 2, 2).to_i(16) end
+      "SHA256:" + Base64.encode(bytes.pack("C*")).gsub("=", "")
+    end
+
+    def ==(other) = other.is_a?(TerminalSsh::Key) && other.to_s() == self.to_s()
+  end
+end
