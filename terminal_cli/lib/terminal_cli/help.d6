@@ -1,0 +1,196 @@
+module TerminalCli
+  # Writes help and errors.
+  class Help
+    WIDEST = 120
+
+    def initialize(root: TerminalCli::Command, output, errors, options: Hash)
+      @root = root
+      @output = output
+      @errors = errors
+      @options = options
+    end
+
+    # The `help` command.
+    def self.command(root: TerminalCli::Command) -> TerminalCli::Command
+      made = TerminalCli::Command.new("help [command]...").summary("Help about any command")
+      made.run() do |call|
+        found = root
+        call.args().each() do |name|
+          below = found.child(name)
+          raise TerminalCli::UsageError.new("no help for #{name.inspect()}: #{found.path()} has no such command") if below == nil
+          found = below
+        end
+        call.show_help(found)
+      end
+      made.complete() do |typed, before|
+        found = root
+        before.each() do |name| found = found.child(name) || found end
+        TerminalCli::Completion.commands(found, typed)
+      end
+      made
+    end
+
+    # The colors for `stream`: only a terminal gets any.
+    def profile(stream)
+      return @options["profile"] if @options.key?("profile")
+      return TerminalPaint.detect_profile(:stdout) if stream == STDOUT
+      return TerminalPaint.detect_profile(:stderr) if stream == STDERR
+      :none
+    end
+
+    def width(stream) -> Int
+      return @options["width"] if @options.key?("width")
+      size = stream == STDOUT || stream == STDERR ? stream.winsize() : nil
+      size == nil || size[1] < 1 ? WIDEST : [size[1], WIDEST].min()
+    end
+
+    def theme(command: TerminalCli::Command, profile) -> TerminalCli::Theme
+      command.find_theme(profile == :none || @options.key?("profile") ? true : TerminalPaint.has_dark_background?())
+    end
+
+    def show(command: TerminalCli::Command)
+      profile = self.profile(@output)
+      theme = self.theme(command, profile)
+      width = self.width(@output)
+      text = TerminalPaint.with_profile(profile) do self.text(command, theme, width, profile) end
+      # Without colors, the space that fills a line out is only clutter.
+      text = text.gsub(Regexp.new(" +\n"), "\n") if profile == :none
+      @output.write(text)
+      nil
+    end
+
+    def text(command: TerminalCli::Command, theme: TerminalCli::Theme, width: Int, profile) -> String
+      parts = []
+      about = command.get_details()
+      parts.push("\n" + theme.style("text").width(width).padding_left(2).render(TerminalCli.capitalized(about))) if about != ""
+
+      usage = self.usage(command, theme, true)
+      examples = command.example() == "" ? [] : TerminalCli::Example.new(command, theme).lines(command.example())
+      inside = ([usage] + examples).map() do |line| TerminalPaint.width(line) end.max()
+      inside = [inside, width - 6].min()
+      # The room around a block only shows when it has a color.
+      room = profile == :none || theme.color("block") == nil ? 0 : 1
+      block = theme.style("text", true).margin_left(2).padding(room, 2).width(inside + 4)
+      parts.push(self.title("usage", theme))
+      parts.push(block.render(self.usage(command, theme, true, inside)))
+      if !examples.empty?()
+        cut = examples.map() do |line| TerminalPaint.width(line) > inside ? TerminalPaint.truncate(line, inside) : line end
+        parts.push(self.title("examples", theme))
+        parts.push(block.render(cut.join("\n")))
+      end
+
+      groups = self.groups(command, theme)
+      longest = 8
+      groups.each() do |group|
+        group[1].each() do |row| longest = [longest, TerminalPaint.width(row[0])].max() end
+      end
+      groups.each() do |group|
+        title, rows, text = group
+        parts.push(self.title(title, theme))
+        rows.each() do |row| parts.push(self.row(row, longest + 2, width)) end
+        next if text == ""
+        parts.push("") if !rows.empty?()
+        parts.push(theme.style("text").width(width).padding_left(4).render(text))
+      end
+      parts.join("\n") + "\n\n"
+    end
+
+    def title(text: String, theme: TerminalCli::Theme) -> String
+      "\n  " + theme.style("title").bold().render(text.upcase()) + "\n"
+    end
+
+    # A name and what it's for, wrapped beside it, or below it when there's no room beside.
+    def row(row: Array, space: Int, width: Int) -> String
+      room = width - space - 4
+      beside = room >= 24
+      room = [width - 8, 10].max() if !beside
+      lines = row[1].split("\n", -1).flat_map() do |line| TerminalPaint.wrap(line, room) end
+      return "    " + row[0] + "\n        " + lines.join("\n        ") if !beside
+      gap = " " * (space - TerminalPaint.width(row[0]))
+      "    " + row[0] + gap + lines.join("\n" + " " * (space + 4))
+    end
+
+    # Each section after the examples: title, rows of name and description, and text.
+    def groups(command: TerminalCli::Command, theme: TerminalCli::Theme) -> Array
+      found = []
+      shown = command.children().reject() do |child| child.hidden() end
+      ([""] + command.groups().keys()).each() do |id|
+        members = shown.select() do |child| child.group() == id || (id == "" && !command.groups().key?(child.group())) end
+        rows = members.map() do |child| [self.usage(child, theme, false), self.describe(child.get_summary(), theme)] end
+        found.push([id == "" ? "commands" : command.groups()[id], rows, ""]) if !rows.empty?()
+      end
+      flags = command.all_flags().reject() do |flag| flag.hidden?() end
+      rows = flags.map() do |flag| [theme.style("flag").render(flag.label()), self.flag_text(flag, theme)] end
+      found.push(["flags", rows, ""])
+      command.sections().each() do |section|
+        title, rows, text = section
+        styled = rows.map() do |row| [theme.style("flag").render(row[0]), self.describe(row[1], theme)] end
+        found.push([title, styled, text])
+      end
+      found
+    end
+
+    def describe(text: String, theme: TerminalCli::Theme) -> String
+      theme.style("description").render(TerminalCli.capitalized(text))
+    end
+
+    def flag_text(flag: TerminalCli::Flag, theme: TerminalCli::Theme) -> String
+      notes = []
+      notes.push(flag.choices().join(", ")) if flag.choices() != nil
+      notes.push("required") if flag.required?()
+      notes.push(flag.choices() == nil ? flag.shown_default() : "default #{flag.shown_default()}") if flag.shown_default() != nil
+      text = self.describe(flag.description(), theme)
+      notes.empty?() ? text : text + theme.style("default").render(" (#{notes.join("; ")})")
+    end
+
+    # How to write a command: with those above it for its own help, in a block, or by itself for
+    # a list. It wraps to `room` when given.
+    def usage(command: TerminalCli::Command, theme: TerminalCli::Theme, whole: Bool, room = nil) -> String
+      parts = []
+      if whole
+        names = command.path().split(" ")
+        parts.push(theme.style("program", true).render(names[0]))
+        names.drop(1).each() do |name| parts.push(theme.style("command", true).render(name)) end
+      else
+        parts.push(theme.style("command").render(command.name()))
+      end
+      extra = command.argument_words()
+      extra = ["[command]"] + extra if !command.children().empty?()
+      visible = command.all_flags().reject() do |flag| flag.hidden?() || (!whole && flag.name() == "help") end
+      extra = extra + ["[--flags]"] if !visible.empty?()
+      extra.each() do |word|
+        parts.push(theme.style(word.start_with?("<") ? "argument" : "dimmed", whole).render(word))
+      end
+      gap = theme.style("dimmed", whole).render(" ")
+      return parts.join(gap) if room == nil
+      lines = [parts[0]]
+      parts.drop(1).each() do |part|
+        if TerminalPaint.width(lines[-1]) + 1 + TerminalPaint.width(part) > room
+          lines.push(theme.style("dimmed", whole).render("  ") + part)
+        else
+          lines[-1] = lines[-1] + gap + part
+        end
+      end
+      lines.join("\n")
+    end
+
+    # An error: plain text for a file or a pipe, styled for a terminal.
+    def error(problem)
+      message = problem.is_a?(StandardError) ? problem.message() : problem.to_s()
+      profile = self.profile(@errors)
+      return @errors.write(message + "\n") if profile == :none && !(@errors == STDERR && IO.tty?(:stderr))
+      theme = self.theme(@root, profile)
+      width = self.width(@errors)
+      text = TerminalPaint.with_profile(profile) do
+        label = TerminalPaint::Style.new().foreground(theme.color("error_text")).background(theme.color("error")).bold().padding(0, 1)
+        ended = message.match?(Regexp.new("[.!?]\\s*$")) ? message : message + "."
+        body = TerminalPaint::Style.new().margin_left(2).width(width - 4).render(TerminalCli.capitalized(ended))
+        out = "\n  " + label.render("ERROR") + "\n\n" + body + "\n\n"
+        out = out + "  Try " + theme.style("flag").render("--help") + " for usage.\n\n" if problem.is_a?(TerminalCli::UsageError)
+        out
+      end
+      @errors.write(text)
+      nil
+    end
+  end
+end

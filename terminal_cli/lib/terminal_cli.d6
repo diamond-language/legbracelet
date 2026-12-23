@@ -1,0 +1,66 @@
+require_cut "terminal_paint"
+
+## Command-line programs with commands, flags, good-looking help and errors, shell completions
+## and man pages. A port of the design of Charm's Fang, with the command tree it stands on.
+##
+## ```ruby
+## require_cut "terminal_cli"
+##
+## app = TerminalCli::Command.new("oven").summary("Bakes things").version("1.2.0")
+## bake = TerminalCli::Command.new("bake <what>...").summary("Bake something")
+## bake.flag("degrees", 190, "how hot", {"short": "d"})
+## bake.run() do |call|
+##   call.say("Baking #{call.args().join(" and ")} at #{call["degrees"]} degrees")
+## end
+## app.add(bake)
+## app.execute(["bake", "bread", "-d", "220"])   # => 0
+## # Baking bread at 220 degrees
+## ```
+##
+## In a program, give it the real arguments and end with the status: `exit(app.execute(ARGV))`.
+module TerminalCli
+  ## Raised for a mistake in the arguments, such as an unknown flag. `execute` shows it with a
+  ## pointer to `--help`. Raise it from a `run` block for a mistake only the block can see.
+  class UsageError < StandardError
+  end
+
+  # How many single-letter changes turn `a` into `b`.
+  def self.distance(a: String, b: String) -> Int
+    row = (0..b.length()).to_a()
+    a.chars().each_with_index() do |left, i|
+      last = row[0]
+      row[0] = i + 1
+      b.chars().each_with_index() do |right, j|
+        above = row[j + 1]
+        changed = last + (left == right ? 0 : 1)
+        row[j + 1] = [changed, above + 1, row[j] + 1].min()
+        last = above
+      end
+    end
+    row[b.length()]
+  end
+
+  # The name nearest to a mistyped `word`, or nil when none is near.
+  def self.nearest(word: String, names: Array)
+    near = names.select() do |name|
+      TerminalCli.distance(word.downcase(), name.downcase()) <= 2 || (word.length() > 1 && name.start_with?(word))
+    end
+    return nil if near.empty?()
+    near.min_by() do |name| TerminalCli.distance(word, name) end
+  end
+
+  # `text` with its first letter a capital.
+  def self.capitalized(text: String) -> String
+    return text if text == ""
+    text.slice(0, 1).upcase() + text.slice(1, text.length() - 1)
+  end
+end
+
+require "./terminal_cli/theme"
+require "./terminal_cli/flag"
+require "./terminal_cli/call"
+require "./terminal_cli/command"
+require "./terminal_cli/example"
+require "./terminal_cli/help"
+require "./terminal_cli/completion"
+require "./terminal_cli/man_page"

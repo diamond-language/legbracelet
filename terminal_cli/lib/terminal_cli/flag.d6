@@ -1,0 +1,83 @@
+module TerminalCli
+  ## One `--flag` of a command; `Command#flag` makes them. The default decides what it takes:
+  ##
+  ## | Default | On the command line | Value |
+  ## |---|---|---|
+  ## | `false` or `true` | `--name`, `--name=false` | a Bool |
+  ## | an Int or a Float | `--name 5`, `--name=5` | the same kind |
+  ## | a String | `--name text` | a String |
+  ## | `nil` | `--name text` | a String, or nil when it isn't given |
+  ## | an Array | `--name a --name b` | an Array of Strings |
+  class Flag
+    OPTIONS = ["short", "required", "hidden", "choices", "inherited", "count", "complete"]
+
+    def initialize(name: String, default, description: String, options: Hash = {})
+      raise ArgumentError.new("a flag's name is letters, digits and dashes: #{name}") unless name.match?(Regexp.new("^[A-Za-z0-9][A-Za-z0-9_-]*$"))
+      strange = options.keys().find() do |key| !OPTIONS.include?(key.to_s()) end
+      raise ArgumentError.new("no flag option #{strange}: use #{OPTIONS.join(", ")}") if strange != nil
+      @name = name
+      @default = default
+      @description = description
+      @short = options["short"]
+      raise ArgumentError.new("--#{name}: a short flag is one character") if @short != nil && @short.length() != 1
+      @required = options["required"] || false
+      @hidden = options["hidden"] || false
+      @choices = options["choices"]
+      @inherited = options["inherited"] || false
+      @count = options["count"] || false
+      @complete = options["complete"]
+    end
+
+    attr name, default, description, short, choices, complete
+
+    def required?() -> Bool = @required
+    def hidden?() -> Bool = @hidden
+    ## Whether the commands below this one have it too.
+    def inherited?() -> Bool = @inherited
+    ## Whether each use adds one, as in `-vvv`.
+    def count?() -> Bool = @count
+    ## Whether it needs a value after it.
+    def takes_value?() -> Bool = !@count && @default != true && @default != false
+    def many?() -> Bool = @default.is_a?(Array)
+
+    ## The flag as it's written: `-d --degrees`.
+    def label() -> String = @short == nil ? "--#{@name}" : "-#{@short} --#{@name}"
+
+    # The default as help shows it, or nil when it says nothing.
+    def shown_default()
+      return nil if @default == nil || @default == false || @default == 0 || @default == 0.0 || @default == ""
+      return @default.empty?() ? nil : @default.join(", ") if @default.is_a?(Array)
+      @default.to_s()
+    end
+
+    # The value written as `text`, after `before`, the value so far.
+    def read(text, before)
+      if @count
+        return (before || 0) + 1 if text == nil
+        return self.whole(text)
+      end
+      if !self.takes_value?()
+        return true if text == nil || ["true", "1", "yes", "on"].include?(text.downcase())
+        return false if ["false", "0", "no", "off"].include?(text.downcase())
+        self.refuse(text, "true or false")
+      end
+      self.refuse(text, @choices.join(", ")) if @choices != nil && !@choices.include?(text)
+      return (before || []) + [text] if self.many?()
+      return self.whole(text) if @default.is_a?(Int)
+      if @default.is_a?(Float)
+        self.refuse(text, "a number") unless text.match?(Regexp.new("^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$"))
+        return text.to_f()
+      end
+      text
+    end
+
+    def whole(text: String) -> Int
+      self.refuse(text, "a whole number") unless text.match?(Regexp.new("^[+-]?[0-9]+$"))
+      text.to_i()
+    end
+
+    def refuse(text: String, wanted: String)
+      raise TerminalCli::UsageError.new("--#{@name} can't be #{text.inspect()}: use #{wanted}")
+    end
+  end
+end

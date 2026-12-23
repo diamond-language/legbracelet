@@ -1,0 +1,104 @@
+module TerminalCli
+  # A command and all those under it as a man page, in roff.
+  class ManPage
+    def initialize(command: TerminalCli::Command)
+      @command = command
+      @out = StringBuilder.new()
+    end
+
+    # The hidden `man` command.
+    def self.command(root: TerminalCli::Command) -> TerminalCli::Command
+      made = TerminalCli::Command.new("man").summary("Generate the man page").hide()
+      made.run() do |call| call.output().write(root.man_page()) end
+      made
+    end
+
+    # Text that roff would take for its own markup, made plain.
+    def self.plain(text: String) -> String
+      text = text.gsub("\\", "\\\\e").gsub("-", "\\\\-")
+      lines = text.split("\n", -1).map() do |line|
+        line.start_with?(".") || line.start_with?("'") ? "\\&" + line : line
+      end
+      lines.join("\n")
+    end
+
+    def line(text: String)
+      @out.append(text + "\n")
+    end
+
+    def heading(text: String) = self.line(".SH #{text.upcase()}")
+
+    # Paragraphs, which a blank line sets apart. An indented one keeps its lines.
+    def paragraphs(text: String)
+      text.strip().split("\n\n").each_with_index() do |part, index|
+        self.line(".PP") if index > 0
+        if part.start_with?(" ")
+          self.line(".nf\n#{TerminalCli::ManPage.plain(part)}\n.fi")
+        else
+          self.line(TerminalCli::ManPage.plain(part))
+        end
+      end
+    end
+
+    def usage(command: TerminalCli::Command) -> String
+      words = command.argument_words()
+      words = ["[command]"] + words if !command.children().empty?()
+      words = words + ["[--flags]"]
+      "\\fB#{TerminalCli::ManPage.plain(command.path())}\\fP #{TerminalCli::ManPage.plain(words.join(" "))}"
+    end
+
+    def flags(command: TerminalCli::Command, flags: Array)
+      flags.reject() do |flag| flag.hidden?() end.each() do |flag|
+        self.line(".TP")
+        value = flag.takes_value?() ? " \\fIvalue\\fP" : ""
+        self.line("\\fB#{TerminalCli::ManPage.plain(flag.label())}\\fP#{value}")
+        text = TerminalCli.capitalized(flag.description())
+        text = text + " (#{flag.choices().join(", ")})" if flag.choices() != nil
+        text = text + " (default: #{flag.shown_default()})" if flag.shown_default() != nil
+        self.line(TerminalCli::ManPage.plain(text))
+      end
+    end
+
+    # The commands below `command`, however deep, with the flags only they have.
+    def commands(command: TerminalCli::Command)
+      command.children().reject() do |child| child.hidden() || child.helper() end.each() do |child|
+        self.line(".SS #{self.usage(child)}")
+        self.paragraphs(TerminalCli.capitalized(child.get_details())) if child.get_details() != ""
+        self.flags(child, child.flags())
+        self.commands(child)
+      end
+    end
+
+    def to_s() -> String
+      name = TerminalCli::ManPage.plain(@command.path().gsub(" ", "-"))
+      self.line(".TH \"#{name.upcase()}\" 1 \"\" \"#{TerminalCli::ManPage.plain(@command.get_version() || "")}\"")
+      self.heading("name")
+      self.line(@command.get_summary() == "" ? name : "#{name} \\- #{TerminalCli::ManPage.plain(@command.get_summary())}")
+      self.heading("synopsis")
+      self.line(self.usage(@command))
+      if @command.get_details() != ""
+        self.heading("description")
+        self.paragraphs(@command.get_details())
+      end
+      self.heading("options")
+      self.flags(@command, @command.all_flags())
+      if !@command.children().empty?()
+        self.heading("commands")
+        self.commands(@command)
+      end
+      if @command.example().strip() != ""
+        self.heading("examples")
+        lines = @command.example().strip().split("\n").map() do |line| line.strip() end
+        self.line(".nf\n#{TerminalCli::ManPage.plain(lines.join("\n"))}\n.fi")
+      end
+      @command.sections().each() do |section|
+        title, rows, text = section
+        self.heading(title)
+        rows.each() do |row| self.line(".TP\n\\fB#{TerminalCli::ManPage.plain(row[0])}\\fP\n#{TerminalCli::ManPage.plain(row[1])}") end
+        self.line(".PP") if text != "" && !rows.empty?()
+        self.paragraphs(text) if text != ""
+      end
+      @out.to_s()
+    end
+  end
+end

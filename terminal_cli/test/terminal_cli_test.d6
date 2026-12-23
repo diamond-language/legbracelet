@@ -1,0 +1,260 @@
+# Tests for the terminal_cli cut. `bash test.sh` runs them in a project with the local cuts
+# installed.
+
+require_cut "terminal_cli"
+
+STATS = {"checks" => 0, "failures" => 0}
+
+def check(name: String, expected, actual)
+  STATS["checks"] += 1
+  return if actual == expected
+  STATS["failures"] += 1
+  puts("FAIL #{name}")
+  puts("  expected: #{expected.inspect()}")
+  puts("  actual:   #{actual.inspect()}")
+end
+
+class Sink
+  def initialize()
+    @text = ""
+  end
+  def write(text: String)
+    @text = @text + text
+  end
+  def text() -> String = @text
+end
+
+def bake_command(calls: Array) -> TerminalCli::Command
+  bake = TerminalCli::Command.new("bake <what>...").summary("bake something").aliases("b")
+  bake.flag("degrees", 190, "how hot", {"short": "d"}).flag("fan", false, "blow", {"short": "f"})
+  bake.flag("kind", "plain", "what sort", {"short": "k", "choices": ["plain", "rye"]}).flag("topping", [], "what goes on it", {"short": "t"})
+  bake.flag("salt", 0.5, "how salty").flag("note", nil, "a note").flag("secret", false, "hush", {"hidden": true})
+  bake.run() do |call| calls.push(call) end
+  bake.complete() do |typed, before| [["bread", "takes an hour"], ["buns", "takes less"], "done:#{before.length()}"] end
+  bake
+end
+
+def oven(calls: Array) -> TerminalCli::Command
+  app = TerminalCli::Command.new("oven").summary("Bakes things").version("1.2.0", "0123456789")
+  app.flag("verbose", 0, "say more", {"short": "V", "count": true, "inherited": true}).flag("local", false, "only here")
+  app.add_group("care", "looking after it")
+  clean = TerminalCli::Command.new("clean [file]").summary("clean it").in_group("care")
+  clean.run() do |call| raise "there's still bread in it" end
+  old = TerminalCli::Command.new("roast").deprecate("use bake")
+  old.run() do |call| call.say("roasted") end
+  app.add(bake_command(calls), clean, old)
+end
+
+# Runs `words`: status, output and errors.
+def try(app: TerminalCli::Command, words: Array, options: Hash = {}) -> Array
+  output = Sink.new()
+  errors = Sink.new()
+  status = app.execute(words, {"output": output, "errors": errors, "width": 60}.merge(options))
+  [status, output.text(), errors.text()]
+end
+
+# The call `words` make, or the error.
+def called(words: Array)
+  calls = []
+  result = try(oven(calls), words)
+  calls.empty?() ? result[2] : calls[0]
+end
+
+# Usage lines.
+def takes(usage: String) = TerminalCli::Command.new(usage).takes()
+check("takes", [[0, 0], [1, 1], [0, 1], [1, nil], [2, nil], [1, 2], [0, nil], [1, 1]],
+      ["a", "a <b>", "a [b]", "a <b>...", "a <b>... <c>", "a <b> [c]", "a [b...]", "a <two words>"].map() do |usage| takes(usage) end)
+
+# Flags.
+call = called(["bake", "bread", "buns"])
+check("args", ["bread", "buns"], call.args())
+check("defaults", [190, false, "plain", [], 0.5, nil, 0], ["degrees", "fan", "kind", "topping", "salt", "note", "verbose"].map() do |name| call[name] end)
+check("not given", false, call.given?("degrees"))
+call = called(["bake", "x", "--degrees=200", "--fan", "--kind", "rye", "--topping", "a", "--topping=b", "--salt", "1.5", "--note", "-", "-VV", "-V"])
+check("long flags", [200, true, "rye", ["a", "b"], 1.5, "-", 3], ["degrees", "fan", "kind", "topping", "salt", "note", "verbose"].map() do |name| call[name] end)
+check("given", true, call.given?("degrees"))
+call = called(["-V", "b", "-fd200", "x", "-k=rye", "-tsalt", "--fan=false", "--", "-y", "--fan"])
+check("short flags, alias, --", [200, false, "rye", ["salt"], 1, ["x", "-y", "--fan"]], ["degrees", "fan", "kind", "topping", "verbose"].map() do |name| call[name] end + [call.args()])
+check("command path", "oven bake", call.command().path())
+unknown = ""
+begin
+  call["nope"]
+rescue problem: ArgumentError
+  unknown = problem.message()
+end
+check("a flag that isn't there", "oven bake has no flag --nope", unknown)
+
+# Mistakes.
+[
+  [["bake"], "oven bake needs <what>...\n"],
+  [["clean", "a", "b"], "oven clean takes at most 1 argument, but got 2\n"],
+  [["bkae"], "unknown command \"bkae\" for \"oven\". Did you mean bake?\n"],
+  [["zzz"], "unknown command \"zzz\" for \"oven\"\n"],
+  [["bake", "x", "--degres", "1"], "unknown flag \"--degres\" for \"oven bake\". Did you mean --degrees?\n"],
+  [["bake", "x", "-z"], "unknown flag \"-z\" for \"oven bake\"\n"],
+  [["bake", "x", "--local"], "unknown flag \"--local\" for \"oven bake\"\n"],
+  [["bake", "x", "-d"], "--degrees needs a value\n"],
+  [["bake", "x", "-d", "hot"], "--degrees can't be \"hot\": use a whole number\n"],
+  [["bake", "x", "--salt=1.2.3"], "--salt can't be \"1.2.3\": use a number\n"],
+  [["bake", "x", "--kind", "oat"], "--kind can't be \"oat\": use plain, rye\n"],
+  [["bake", "x", "--fan=maybe"], "--fan can't be \"maybe\": use true or false\n"],
+  [["clean"], "there's still bread in it\n"],
+  [["help", "nope"], "no help for \"nope\": oven has no such command\n"]
+].each() do |row|
+  words, message = row
+  check(words.join(" "), [1, "", message], try(oven([]), words))
+end
+strict = TerminalCli::Command.new("send").flag("to", nil, "who", {"required": true}).flag("by", nil, "how", {"required": true})
+strict.run() do |call| nil end
+check("required", "send needs --by\n", try(strict, ["--to", "me"])[2])
+
+# Version, help and the rest.
+check("version", [0, "oven version 1.2.0 (0123456)\n", ""], try(oven([]), ["-v"]))
+check("the version is the program's", "unknown flag \"--version\" for \"oven bake\"\n", try(oven([]), ["bake", "x", "--version"])[2])
+check("deprecated", [0, "roasted\n", "oven roast is deprecated: use bake\n"], try(oven([]), ["roast"]))
+help = try(oven([]), ["bake", "--help"])[1]
+check("help", "
+  Bake something
+
+  USAGE
+
+    oven bake <what>... [--flags]
+
+  FLAGS
+
+    -d --degrees  How hot (190)
+    -f --fan      Blow
+    -k --kind     What sort (plain, rye; default plain)
+    -t --topping  What goes on it
+    --salt        How salty (0.5)
+    --note        A note
+    -V --verbose  Say more
+    -h --help     Help for bake
+
+", help)
+check("help after a mistake", help, try(oven([]), ["bake", "--help", "--nope"])[1])
+check("the help command", help, try(oven([]), ["help", "bake"])[1])
+whole = try(oven([]), [])[1]
+check("no command shows help", whole, try(oven([]), ["--help"])[1])
+check("groups", true, whole.include?("  LOOKING AFTER IT\n\n    clean [file] [--flags]"))
+check("hidden", false, whole.include?("roast") || whole.include?("    man"))
+narrow = try(oven([]), [], {"width": 40})[1]
+check("fits", [], narrow.split("\n").select() do |line| TerminalPaint.width(line) > 40 end)
+plain = TerminalCli::Command.new("cat [file]...")
+plain.run() do |call| call.say(call.args().join(",")) end
+check("one command: words are arguments", "help,man\n", try(plain, ["help", "man"])[1])
+
+# Examples and colors.
+paint = TerminalCli::Command.new("oven").examples("\n  # Bread:\n  oven bake \"a b\" --degrees 5 -k=rye | tee > log\n  X=1 oven \\\n    bake\n")
+paint.add(bake_command([]))
+check("examples", true, try(paint, [])[1].include?("    # Bread:\n    oven bake \"a b\" --degrees 5 -k=rye | tee > log\n    X=1 oven \\\n      bake\n"))
+def simple(dark: Bool) = TerminalCli::Theme.new({"command" => 1, "string" => 2, "flag" => 3, "program" => 4, "error" => 5, "error_text" => 6})
+colored = try(paint.theme(simple), [], {"profile": :ansi})[1]
+check("colored examples", true, colored.include?("\e[34moven\e[0m \e[31mbake\e[0m \e[32m\"a b\"\e[0m \e[33m--degrees\e[0m 5 \e[33m-k=\e[0mrye"))
+shown = try(paint, ["nope"], {"profile": :ansi})[2]
+check("styled error", ["  ERROR ", "", "  Unknown command \"nope\" for \"oven\".", "", "  Try --help for usage.", "", ""],
+      TerminalPaint.strip(shown).split("\n", -1).drop(1).map() do |line| line == "   ERROR " ? "  ERROR " : line.gsub(Regexp.new(" +$"), "") end)
+refused = false
+begin
+  TerminalCli::Theme.new({"colour" => 1})
+rescue problem: ArgumentError
+  refused = true
+end
+check("a theme's parts are checked", true, refused)
+
+# Hooks.
+order = []
+outer = TerminalCli::Command.new("a")
+outer.before() do |call| order.push("before a") end
+outer.after() do |call| order.push("after a") end
+inner = TerminalCli::Command.new("b")
+inner.before() do |call| order.push("before b") end
+inner.after() do |call| order.push("after b") end
+inner.run() do |call| order.push("b") end
+outer.add(inner)
+try(outer, ["b"])
+check("hooks", ["before a", "before b", "b", "after b", "after a"], order)
+
+# Building it wrong.
+def refuses(&block) -> Bool
+  begin
+    yield()
+    false
+  rescue problem: ArgumentError
+    true
+  end
+end
+check("the same command twice", true, refuses() do TerminalCli::Command.new("a").add(TerminalCli::Command.new("b"), TerminalCli::Command.new("c").aliases("b")) end)
+check("the same short flag twice", true, refuses() do TerminalCli::Command.new("a").flag("x", 1, "", {"short": "x"}).flag("y", 1, "", {"short": "x"}) end)
+check("a flag option that isn't one", true, refuses() do TerminalCli::Command.new("a").flag("x", 1, "", {"shrot": "x"}) end)
+
+# Completions.
+def completes(*words) = try(oven([]), ["__complete"] + words)[1]
+check("commands", "bake\tbake something\n:none\n", completes("b"))
+check("flags not used yet", "--degrees\thow hot\n:none\n", completes("bake", "--d"))
+check("a used flag", ":none\n", completes("bake", "-d5", "--d"))
+check("a flag used again", "--topping\twhat goes on it\n:none\n", completes("bake", "-tx", "--t"))
+check("choices", "rye\n:none\n", completes("bake", "--kind", "r"))
+check("choices after =", "--kind=rye\n:none\n", completes("bake", "--kind=r"))
+check("a flag that takes a file", ":files\n", completes("bake", "--note", ""))
+check("a number has none", ":none\n", completes("bake", "-d", ""))
+check("arguments", "bread\ttakes an hour\nbuns\ttakes less\n:none\n", completes("bake", "x", "b"))
+check("what came before", "done:1\n:none\n", completes("bake", "x", "d"))
+check("files for arguments", ":files\n", completes("clean", ""))
+check("enough arguments", ":none\n", completes("clean", "x", ""))
+check("a mistake", ":none\n", completes("bake", "--nope", ""))
+["bash", "zsh", "fish", "nushell"].each() do |shell|
+  script = oven([]).completion_script(shell)
+  check("#{shell} script", [true, false], [script.include?("oven"), script.include?("PROGRAM") || script.include?("FUNCTION")])
+  check("#{shell} command", script, try(oven([]), ["completion", shell])[1])
+end
+
+# Bash runs its script against a real program.
+source = "require_cut \"terminal_cli\"
+app = TerminalCli::Command.new(\"oven\")
+bake = TerminalCli::Command.new(\"bake [what]...\").flag(\"kind\", \"\", \"\", {\"choices\": [\"rye\", \"oat:thin\", \"oat:thick\"]}).flag(\"from\", \"\", \"\")
+bake.complete() do |typed, before| [\"bread:white\", \"bread:brown\", \"buns\"] end
+app.add(bake, TerminalCli::Command.new(\"show [file]\"))
+exit(app.execute(ARGV))
+"
+File.write("oven.d6", source)
+File.write("some file.txt", "")
+File.write("oven", "#!/bin/sh\nexec \"${DIAMOND_BIN:-d6}\" oven.d6 \"$@\"\n")
+Process.run(["chmod", "+x", "oven"])
+File.write("oven.bash", oven([]).completion_script("bash"))
+bash = "source ./oven.bash
+line=\"$1\"
+COMP_LINE=\"$line\" COMP_POINT=${#line}
+# Bash's own splitting, which makes words of = and :.
+read -ra COMP_WORDS <<< \"$(sed 's/[=:]/ & /g' <<< \"$line\")\"
+[[ $line == *' ' ]] && COMP_WORDS+=('')
+COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+_oven_complete
+printf '%s,' \"${COMPREPLY[@]}\"
+"
+[
+  ["./oven b", "bake,"],
+  ["./oven bake --k", "--kind,"],
+  ["./oven bake --kind r", "rye,"],
+  ["./oven bake --kind=oat:th", "thin,thick,"],
+  ["./oven bake bread:w", "white,"],
+  ["./oven bake bu", "buns,"],
+  ["./oven bake bread:white b", "bread:white,bread:brown,buns,"],
+  ["./oven show some", "some file.txt,"],
+  ["./oven bake --from=some", "some file.txt,"]
+].each() do |row|
+  line, expected = row
+  ended = Process.run(["bash", "-c", bash, "bash", line])
+  check("bash: #{line}", expected, ended.stdout() + ended.stderr())
+end
+
+# The man page.
+page = oven([]).man_page()
+check("man page", [true, true, false], [page.start_with?(".TH \"OVEN\" 1 \"\" \"1.2.0 (0123456)\"\n"), page.include?(".SS \\fBoven bake\\fP <what>... [\\-\\-flags]\n"), page.include?("roast")])
+tricky = TerminalCli::Command.new("x").details(".hidden \\ line\n'quote\n\n  code -x").man_page()
+check("man markup is plain", true, tricky.include?("\\&.hidden \\e line\n\\&'quote\n.PP\n.nf\n  code \\-x\n.fi\n"))
+with_commands = try(oven([]), ["man"])[1]
+check("the man command", page, with_commands)
+
+puts("#{STATS["checks"]} checks, #{STATS["failures"]} failures")
+exit(STATS["failures"] == 0 ? 0 : 1)

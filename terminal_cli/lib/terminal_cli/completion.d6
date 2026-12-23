@@ -1,0 +1,109 @@
+module TerminalCli
+  # Shell completions. The scripts run `app __complete WORDS...`, the last word being the one
+  # that's typed so far, and get a line for each completion, `word<tab>description`, then `:files`
+  # when file names belong there too, or `:none`.
+  module Completion
+    SHELLS = ["bash", "zsh", "fish", "nushell"]
+
+    # The `completion` command, with one for each shell.
+    def self.command(root: TerminalCli::Command) -> TerminalCli::Command
+      made = TerminalCli::Command.new("completion").summary("Generate the autocompletion script for a shell")
+      SHELLS.each() do |shell|
+        below = TerminalCli::Command.new(shell).summary("Generate the autocompletion script for #{shell}")
+        below.details("Writes the script that completes #{root.name()} in #{shell}.\n\n#{TerminalCli::Completion.advice(root.name(), shell)}")
+        below.run() do |call| call.output().write(root.completion_script(shell)) end
+        made.add(below)
+      end
+      made
+    end
+
+    def self.advice(name: String, shell: String) -> String
+      case shell
+      when "bash" then "To load it in every session, needing the bash-completion package:\n\n  #{name} completion bash > ~/.local/share/bash-completion/completions/#{name}"
+      when "zsh" then "To load it in every session, with a directory of your $fpath:\n\n  #{name} completion zsh > \"${fpath[1]}/_#{name}\""
+      when "fish" then "To load it in every session:\n\n  #{name} completion fish > ~/.config/fish/completions/#{name}.fish"
+      else "To load it in every session:\n\n  mkdir ($nu.data-dir | path join \"vendor/autoload\")\n  #{name} completion nushell | save -f ($nu.data-dir | path join \"vendor/autoload/#{name}.nu\")"
+      end
+    end
+
+    # The commands under `command` that begin with `typed`, as `[name, summary]`.
+    def self.commands(command: TerminalCli::Command, typed: String) -> Array
+      shown = command.children().select() do |child| !child.hidden() && child.name().start_with?(typed) end
+      shown.map() do |child| [child.name(), child.get_summary()] end
+    end
+
+    def self.answer(root: TerminalCli::Command, words: Array) -> String
+      root.add_helpers()
+      typed = words.empty?() ? "" : words[-1]
+      found = []
+      files = false
+      begin
+        parser = TerminalCli::Parser.new(root).read(words.take([words.length() - 1, 0].max()), true)
+        found, files = TerminalCli::Completion.candidates(parser, typed)
+      rescue problem
+        # A line that's wrong already has no completions.
+        found = []
+      end
+      out = StringBuilder.new()
+      found.each() do |entry|
+        word, about = entry.is_a?(Array) ? entry : [entry, ""]
+        # Tabs and newlines would break the line up.
+        about = about.gsub(Regexp.new("\\s+"), " ")
+        out.append(about == "" ? word : word + "\t" + about)
+        out.append("\n")
+      end
+      out.append(files ? ":files\n" : ":none\n")
+      out.to_s()
+    end
+
+    # What can go where `typed` is, and whether file names can.
+    def self.candidates(parser: TerminalCli::Parser, typed: String) -> Array
+      command = parser.command()
+      return TerminalCli::Completion.values(parser.waiting(), typed, "") if parser.waiting() != nil
+      if !parser.plain() && typed.start_with?("-")
+        at = typed.index("=")
+        if at != nil && typed.start_with?("--")
+          flag = command.find_flag(typed.slice(2, at - 2))
+          return [[], false] if flag == nil
+          return TerminalCli::Completion.values(flag, typed.slice(at + 1, typed.length() - at - 1), typed.slice(0, at + 1))
+        end
+        flags = command.all_flags().select() do |flag|
+          again = flag.many?() || flag.count?() || !parser.values().key?(flag.name())
+          !flag.hidden?() && again && ("--" + flag.name()).start_with?(typed)
+        end
+        return [flags.map() do |flag| ["--" + flag.name(), flag.description()] end, false]
+      end
+      below = parser.args().empty?() && !parser.plain() ? TerminalCli::Completion.commands(command, typed) : []
+      most = command.takes()[1]
+      return [below, false] if most != nil && parser.args().length() >= most
+      return [below, true] if command.completer() == nil
+      [below + TerminalCli::Completion.matching(command.completer().call(typed, parser.args()), typed), false]
+    end
+
+    # Completions for a flag's value, each after `lead`.
+    def self.values(flag: TerminalCli::Flag, typed: String, lead: String) -> Array
+      given = flag.choices()
+      given = flag.complete().call(typed) if given == nil && flag.complete() != nil
+      return [[], flag.default() == nil || flag.default().is_a?(String) || flag.many?()] if given == nil
+      found = TerminalCli::Completion.matching(given, typed)
+      return [found, false] if lead == ""
+      [found.map() do |entry| entry.is_a?(Array) ? [lead + entry[0], entry[1]] : lead + entry end, false]
+    end
+
+    def self.matching(entries: Array, typed: String) -> Array
+      entries.select() do |entry| (entry.is_a?(Array) ? entry[0] : entry).start_with?(typed) end
+    end
+
+    def self.script(name: String, shell: String) -> String
+      template = case shell
+      when "bash" then File.embed("./scripts/complete.bash")
+      when "zsh" then File.embed("./scripts/complete.zsh")
+      when "fish" then File.embed("./scripts/complete.fish")
+      when "nushell" then File.embed("./scripts/complete.nu")
+      else raise ArgumentError.new("no completions for #{shell}: use #{SHELLS.join(", ")}")
+      end
+      # A name in a shell function may not have a dash.
+      template.split("FUNCTION", -1).join("_" + name.gsub(Regexp.new("[^A-Za-z0-9]"), "_")).split("PROGRAM", -1).join(name)
+    end
+  end
+end
