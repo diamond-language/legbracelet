@@ -10,6 +10,17 @@
       "version": "0.2.1"
     },
     {
+      "archive": "terminal_cli.tar",
+      "code_sha256": "1ebfe1b9a1d5f76e58dc98546fe64f2098e03507dd0a7fe923364987308d3171",
+      "dependencies": {
+        "terminal_paint": "^0.2.1"
+      },
+      "name": "terminal_cli",
+      "sha256": "9751c933f76603ba4fac546494ca48022c6ea98a19641fe87f769f407ffba5e5",
+      "size": 73728,
+      "version": "0.1.0"
+    },
+    {
       "archive": "terminal_program.tar",
       "code_sha256": "00310024d85292eb5507b6e3109c90af46bd05bb8b6151a1d04a709a1644bd82",
       "dependencies": {
@@ -22,16 +33,26 @@
       "version": "0.3.2"
     },
     {
+      "archive": "terminal_motion.tar",
+      "code_sha256": "574a474638fb3bfad01dff1171ded54734fc2e2cd0656a3260aa21cc0db4c6f4",
+      "dependencies": {},
+      "name": "terminal_motion",
+      "sha256": "0385581be3ad9b71f45b92b7783bd8727538bb535111cc1d6e328ea53cb57bb2",
+      "size": 16896,
+      "version": "0.1.0"
+    },
+    {
       "archive": "terminal_widgets.tar",
-      "code_sha256": "786d79f4c029ff6257e3e3e299c117bdb6e01e89a4e49b7f798e389c3bf5ffbb",
+      "code_sha256": "779069ddf8c539899897e1b64f53f03170645f40298005aa3e18d39f919169f8",
       "dependencies": {
+        "terminal_motion": "^0.1.0",
         "terminal_paint": "^0.2.0",
         "terminal_program": "^0.3.0"
       },
       "name": "terminal_widgets",
-      "sha256": "e40f99dd9eb7c32b06710862e63290c367de346888b971f67357d74ebffa1f19",
+      "sha256": "b831be9f62175d2411889e851f6fbc673679489655960eafd4b16ad0a0596d80",
       "size": 130048,
-      "version": "0.3.1"
+      "version": "0.3.2"
     },
     {
       "archive": "terminal_forms.tar",
@@ -45,6 +66,17 @@
       "name": "terminal_forms",
       "sha256": "56f6c0a861621170dcd0f031e635a075c5bd49ced4c82df396309dc07de841ed",
       "size": 125952,
+      "version": "0.1.0"
+    },
+    {
+      "archive": "terminal_log.tar",
+      "code_sha256": "cac76271e586efd1628395078b4d6cad6cc0204cb1ad408698ef53c44cab81aa",
+      "dependencies": {
+        "terminal_paint": "^0.2.1"
+      },
+      "name": "terminal_log",
+      "sha256": "1c2878863bc108fa0141e76b02cdcc751efc933319cc4a3c9b48f0dab9306424",
+      "size": 30208,
       "version": "0.1.0"
     },
     {
