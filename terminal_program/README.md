@@ -84,6 +84,7 @@ The widgets in terminal_widgets fit inside one: call their `update(key)` with
 | `DeviceAttributesMsg` | The answer to `request_device_attributes()` | `attributes`, `sixel?` |
 | `KeyboardEnhancementsMsg` | The answer to `request_keyboard_enhancements()` | `flags`, `disambiguated?`, `releases?` |
 | `ClipboardMsg` | The answer to `read_clipboard()` | `text`, `selection` (`"c"` or `"p"`) |
+| `ImagesMsg` | The first `Picture` was loaded, or the answer to `request_images()` | `protocol`, `cell_width`, `cell_height`, `pixels?` |
 | `CellSizeMsg` | The answer to `request_cell_size()` | `width`, `height` (pixels) |
 | `NotificationClickedMsg` | A Kitty notification sent with an `id` was clicked | `id` |
 
@@ -186,17 +187,51 @@ ends.
 
 ## Images
 
-`TerminalProgram::Image` holds RGBA pixels: `Image.from_file(path)` and
-`Image.from_png(bytes)` read any PNG (every color type and bit depth, interlaced or not), and
-`Image.new(width, height, pixels)` takes the numbers directly. `show_image(image, x, y,
-columns, rows, id, protocol)` draws one over the view at a cell position and size, and
-draws it again whenever the lines under it change; `hide_image(id)` takes it off.
+`TerminalProgram::Image` holds RGBA pixels. `Image.from_file(path)` and `Image.decode(bytes)`
+read PNGs (every color type and bit depth, interlaced or not), JPEGs (baseline and progressive,
+turned the way the camera was held) and the first frame of GIFs; `Image.new(width, height,
+pixels)` takes the numbers directly. Both readers take the most pixels wanted across and down,
+which makes big photos several times faster: read them in a `perform`, at the size they'll show.
 
-The protocol is `:kitty` (the Kitty graphics protocol, also in Ghostty), `:iterm` (iTerm2
-and WezTerm), `:sixel` (foot, mlterm, tmux and others) or `:half_blocks`, characters that
-show two pixels each and work anywhere with colors. nil picks by the terminal's
-environment (`Image.protocol`); a `DeviceAttributesMsg` with `sixel?` is surer for Sixel,
-and `request_cell_size()` gives the cell size in pixels that Sixel images scale to.
+A `Picture` is an image in the text of a view. `picture.view()` is a block of cells to join,
+pad, scroll and cut like other text, and `picture.load()` is the command that gives the program
+the image. Wherever the cells end up on screen, that part of the image is drawn.
+
+```ruby
+require_cut "terminal_program"
+
+class Poster
+  def initialize(image: TerminalProgram::Image)
+    @picture = TerminalProgram::Picture.new(1, image, 30, image.rows_for(30))
+  end
+
+  def init() = @picture.load()
+  def update(msg) = msg.is_a?(TerminalProgram::KeyMsg) ? TerminalProgram.quit() : nil
+
+  def view()
+    frame = TerminalPaint::Style.new().border(TerminalPaint::Border.rounded())
+    frame.render(@picture.view()) + "\nany key to close"
+  end
+end
+
+poster = Poster.new(TerminalProgram::Image.new(60, 40))
+TerminalPaint.size(poster.view())   # => [32, 13]
+```
+
+`unload()` drops it, and loading another with the same `id` replaces it. The view doesn't depend
+on the terminal: with the first picture, the program asks how it shows images, and sends an
+`ImagesMsg` with the `protocol` and the size of a cell (`request_images()` asks sooner, and
+`"images"` in the options decides without asking):
+
+| `protocol` | |
+|---|---|
+| `:kitty` | Kitty and Ghostty, and in tmux inside them with `set -g allow-passthrough on` |
+| `:iterm` | iTerm2 and WezTerm |
+| `:sixel` | Terminals that say they draw Sixel, such as foot, in 216 dithered colors |
+| `:half_blocks` | Everything else: colored characters, two pixels each. `pixels?()` is false |
+
+`show_image(image, x, y, columns, rows, id, protocol)` draws one over the view instead, at a fixed
+place, and `hide_image(id)` takes it off.
 
 ```ruby
 require_cut "terminal_program"
@@ -209,7 +244,8 @@ dot.half_blocks(1, 1)   # => ["\x1b[38;2;255;0;0;48;2;0;0;255m▀\x1b[0m"]
 The encoders stand alone too: `kitty_transmit(id)` with `Image.kitty_place` and
 `Image.kitty_delete`, `iterm(columns, rows)`, `sixel(columns, rows, cell_width,
 cell_height)`, `half_blocks(columns, rows)` for lines to put in a view, `to_png()`,
-`resize(width, height)` and `rows_for(columns)` for a height that keeps the image's shape.
+`resize(width, height)`, `fit(max_width, max_height)`, `crop(x, y, width, height)` and
+`rows_for(columns)` for a height that keeps the image's shape.
 
 ## Notifications
 
@@ -246,6 +282,7 @@ the program quit, raised or got a signal. The options are a Hash:
 - `"keyboard"`: Kitty keyboard protocol flags, as for `keyboard(flags)`.
 - `"output"`: any object with `write` and `flush` (STDOUT); `TerminalProgram::Recorder`
   collects it. `"size"` gives `[width, height]` when the output isn't a terminal.
+- `"images"`: how to show each `Picture`, instead of asking the terminal (see [Images](#images)).
 
 `start()` runs the program on its own thread instead and returns at once. From the thread
 that started it, `send(msg)` delivers a message, `quit()` and `kill()` end it (`kill` skips

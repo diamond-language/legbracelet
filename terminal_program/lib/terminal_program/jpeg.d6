@@ -1,0 +1,763 @@
+module TerminalProgram
+  # One color component of a JPEG: its sampling, tables and decoded samples.
+  class JpegPart
+    attr id: Int
+    attr across: Int
+    attr down: Int
+    attr quant: Int
+    # Blocks in a row and in a column, whole MCUs.
+    attr wide: Int
+    attr high: Int
+    attr samples: Array
+    attr coefficients: Array
+    attr dc
+    attr ac
+    attr last: Int
+
+    def initialize(id: Int, across: Int, down: Int, quant: Int)
+      @id = id
+      @across = across
+      @down = down
+      @quant = quant
+      @wide = 0
+      @high = 0
+      @samples = []
+      @coefficients = []
+      @dc = nil
+      @ac = nil
+      @last = 0
+    end
+
+    # Room for `wide` by `high` blocks of `size` by `size` samples, and `kept` coefficients each.
+    def allocate(wide: Int, high: Int, size: Int, kept: Int)
+      @wide = wide
+      @high = high
+      @samples = Array.new(wide * high * size * size, 128)
+      @coefficients = Array.new(wide * high * kept, 0)
+    end
+
+    def use(dc, ac)
+      @dc = dc
+      @ac = ac
+      @last = 0
+    end
+
+    def last=(value: Int)
+      @last = value
+    end
+  end
+
+  # A Huffman table: codes up to 9 bits by lookup, longer ones by length.
+  class JpegCodes
+    attr quick: Array
+    attr values: Array
+    attr highest: Array
+    attr offsets: Array
+
+    def initialize(counts: Array, values: Array)
+      @values = values
+      @quick = Array.new(512, 0)
+      @highest = Array.new(18, -1)
+      @offsets = Array.new(18, 0)
+      code = 0
+      index = 0
+      (1..16).each() do |length|
+        @offsets[length] = index - code
+        counts[length - 1].times() do
+          raise ArgumentError.new("a damaged JPEG") if index >= values.length()
+          if length <= 9
+            first = code << (9 - length)
+            (0...(1 << (9 - length))).each() do |rest|
+              raise ArgumentError.new("a damaged JPEG") if first + rest > 511
+              @quick[first + rest] = (length << 8) | values[index]
+            end
+          end
+          code += 1
+          index += 1
+        end
+        @highest[length] = code - 1 if counts[length - 1] > 0
+        code = code << 1
+      end
+    end
+  end
+
+  # Reads a baseline or progressive JPEG. Wanting a small picture, it works out each 8 by 8
+  # block at 4, 2 or 1 pixels a side, which is most of the work of a photo saved.
+  class JpegReader
+    ZIGZAG = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
+              28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54,
+              47, 55, 62, 63]
+    # A progressive JPEG with more pixels than this is read from its averages alone.
+    PROGRESSIVE = 2500000
+
+    def initialize(data: String, max_width, max_height)
+      @data = data
+      @max_width = max_width
+      @max_height = max_height
+      @position = 2
+      @bits = 0
+      @count = 0
+      @quants = {}
+      @dc_codes = {}
+      @ac_codes = {}
+      @parts = []
+      @width = 0
+      @height = 0
+      @progressive = false
+      @restart = 0
+      @run = 0
+      @adobe = nil
+      @turn = 1
+      @size = 8
+      @kept = 0
+      @block = Array.new(64, 0)
+      @half = Array.new(64, 0.0)
+      @basis = []
+      @scanned = false
+    end
+
+    def read() -> TerminalProgram::Image
+      loop do
+        marker = self.next_marker()
+        break if marker == nil || marker == 217
+        length = self.u16(@position)
+        raise ArgumentError.new("a damaged JPEG") if length < 2
+        body = @position + 2
+        finish = @position + length
+        @position = finish
+        case marker
+        when 219 then self.read_quants(body, finish)
+        when 196 then self.read_codes(body, finish)
+        when 192, 193, 194 then self.read_frame(body, marker == 194)
+        when 195, 197, 198, 199, 201, 202, 203, 205, 206, 207 then raise ArgumentError.new("a kind of JPEG this can't read")
+        when 221 then @restart = self.u16(body)
+        when 225 then self.read_exif(body, finish)
+        when 238 then @adobe = @data.getbyte(body + 11) if @data.byteslice(body, 5) == "Adobe"
+        when 218 then self.read_scan(body)
+        end
+      end
+      raise ArgumentError.new("a JPEG without a picture") unless @scanned
+      self.finish_progressive() if @progressive
+      self.turned(self.colors())
+    end
+
+    # Reads past the end are zeros, so a cut-off file shows what there is of it.
+    def byte(at: Int) -> Int = @data.getbyte(at) || 0
+    def u16(at: Int) -> Int = (self.byte(at) << 8) | self.byte(at + 1)
+
+    # The next marker's number, with @position after it; nil at the end.
+    def next_marker()
+      size = @data.bytesize()
+      while @position + 1 < size
+        if @data.getbyte(@position) == 255
+          kind = @data.getbyte(@position + 1)
+          if kind != 0 && kind != 255 && kind != 1 && (kind < 208 || kind > 216)
+            @position += 2
+            return kind
+          end
+        end
+        @position += 1
+      end
+      nil
+    end
+
+    def read_quants(body: Int, finish: Int)
+      at = body
+      while at < finish
+        info = self.byte(at)
+        at += 1
+        table = Array.new(64, 0)
+        (0...64).each() do |index|
+          if info >> 4 == 0
+            table[index] = self.byte(at)
+            at += 1
+          else
+            table[index] = self.u16(at)
+            at += 2
+          end
+        end
+        @quants[info & 15] = table
+      end
+    end
+
+    def read_codes(body: Int, finish: Int)
+      at = body
+      while at < finish
+        info = self.byte(at)
+        counts = (1..16).map() do |index| self.byte(at + index) end
+        total = counts.sum()
+        raise ArgumentError.new("a damaged JPEG") if total > 256
+        values = (0...total).map() do |index| self.byte(at + 17 + index) end
+        codes = TerminalProgram::JpegCodes.new(counts, values)
+        if info >> 4 == 0
+          @dc_codes[info & 15] = codes
+        else
+          @ac_codes[info & 15] = codes
+        end
+        at += 17 + total
+      end
+    end
+
+    def read_frame(body: Int, progressive: Bool)
+      raise ArgumentError.new("a damaged JPEG") unless @parts.empty?()
+      raise ArgumentError.new("a kind of JPEG this can't read") unless self.byte(body) == 8
+      @progressive = progressive
+      @height = self.u16(body + 1)
+      @width = self.u16(body + 3)
+      TerminalProgram::Image.check_size(@width, @height)
+      count = self.byte(body + 5)
+      raise ArgumentError.new("a kind of JPEG this can't read") unless [1, 3, 4].include?(count)
+      count.times() do |index|
+        at = body + 6 + index * 3
+        across = self.byte(at + 1) >> 4
+        down = self.byte(at + 1) & 15
+        raise ArgumentError.new("a damaged JPEG") if across < 1 || across > 4 || down < 1 || down > 4
+        @parts.push(TerminalProgram::JpegPart.new(self.byte(at), across, down, self.byte(at + 2)))
+      end
+      @across = @parts.map() do |part| part.across() end.max()
+      @down = @parts.map() do |part| part.down() end.max()
+      self.choose_size()
+      @kept = progressive ? (@size == 1 ? 1 : 64) : 0
+      @mcus_wide = (@width + 8 * @across - 1) / (8 * @across)
+      @mcus_high = (@height + 8 * @down - 1) / (8 * @down)
+      @parts.each() do |part|
+        part.allocate(@mcus_wide * part.across(), @mcus_high * part.down(), @size, @kept)
+      end
+    end
+
+    # How many pixels a side each block becomes: the fewest that still cover what's wanted.
+    def choose_size()
+      scale = TerminalProgram::Image.fit_scale(@width, @height, @max_width, @max_height)
+      if @turn > 4
+        scale = TerminalProgram::Image.fit_scale(@height, @width, @max_width, @max_height)
+      end
+      @size = 8
+      [4, 2, 1].each() do |size| @size = size if size / 8.0 >= scale end
+      @size = 1 if @progressive && @width * @height > PROGRESSIVE
+      # basis[pixel * size + frequency] of the inverse DCT.
+      size = @size
+      @basis = Array.new(size * size, 0.0)
+      (0...size).each() do |pixel|
+        (0...size).each() do |frequency|
+          weight = frequency == 0 ? Math.sqrt(1.0 / 8) : Math.sqrt(2.0 / 8)
+          @basis[pixel * size + frequency] = weight * Math.cos((2 * pixel + 1) * frequency * Math.pi() / (2 * size))
+        end
+      end
+    end
+
+    # The Exif orientation, which phones write instead of turning the picture.
+    def read_exif(body: Int, finish: Int)
+      return nil unless @data.byteslice(body, 4) == "Exif" && finish - body > 22
+      start = body + 6
+      little = self.byte(start) == 73
+      first = start + self.exif_number(start + 4, 4, little)
+      count = self.exif_number(first, 2, little)
+      [count, 100].min().times() do |index|
+        at = first + 2 + index * 12
+        break if at + 12 > finish
+        if self.exif_number(at, 2, little) == 274
+          turn = self.exif_number(at + 8, 2, little)
+          @turn = turn if turn >= 1 && turn <= 8
+        end
+      end
+    end
+
+    def exif_number(at: Int, size: Int, little: Bool) -> Int
+      total = 0
+      size.times() do |index|
+        total = (total << 8) | self.byte(little ? at + size - 1 - index : at + index)
+      end
+      total
+    end
+
+    # Bits
+
+    def fill()
+      data = @data
+      at = @position
+      count = @count
+      bits = @bits & ((1 << count) - 1)
+      while count <= 32
+        byte = data.getbyte(at)
+        if byte == nil
+          byte = 0
+        elsif byte == 255
+          if data.getbyte(at + 1) == 0
+            at += 2
+          else
+            # A marker ends the data: zeros from here.
+            byte = 0
+          end
+        else
+          at += 1
+        end
+        bits = (bits << 8) | byte
+        count += 8
+      end
+      @bits = bits
+      @count = count
+      @position = at
+    end
+
+    def take(count: Int) -> Int
+      return 0 if count == 0
+      self.fill() if @count < count
+      @count -= count
+      (@bits >> @count) & ((1 << count) - 1)
+    end
+
+    def symbol(codes: TerminalProgram::JpegCodes) -> Int
+      self.fill() if @count < 16
+      found = codes.quick()[(@bits >> (@count - 9)) & 511]
+      if found != 0
+        @count -= found >> 8
+        return found & 255
+      end
+      ahead = (@bits >> (@count - 16)) & 65535
+      highest = codes.highest()
+      length = 10
+      while length <= 16
+        code = ahead >> (16 - length)
+        if code <= highest[length]
+          @count -= length
+          return codes.values()[codes.offsets()[length] + code] || 0
+        end
+        length += 1
+      end
+      raise ArgumentError.new("a damaged JPEG")
+    end
+
+    # A signed value written in `count` bits.
+    def signed(count: Int) -> Int
+      return 0 if count == 0
+      value = self.take(count)
+      value < (1 << (count - 1)) ? value - (1 << count) + 1 : value
+    end
+
+    # Scans
+
+    def read_scan(body: Int)
+      raise ArgumentError.new("a damaged JPEG") if @parts.empty?()
+      count = self.byte(body)
+      parts = []
+      count.times() do |index|
+        id = self.byte(body + 1 + index * 2)
+        tables = self.byte(body + 2 + index * 2)
+        part = @parts.find() do |each| each.id() == id end
+        raise ArgumentError.new("a damaged JPEG") if part == nil
+        part.use(@dc_codes[tables >> 4], @ac_codes[tables & 15])
+        parts.push(part)
+      end
+      raise ArgumentError.new("a damaged JPEG") if parts.empty?()
+      at = body + 1 + count * 2
+      first = self.byte(at)
+      last = [self.byte(at + 1), 63].min()
+      high = self.byte(at + 2) >> 4
+      low = self.byte(at + 2) & 15
+      @scanned = true
+      # Averages alone don't need the scans of detail.
+      return nil if @progressive && first > 0 && @kept == 1
+      needs_dc = !@progressive || first == 0 && high == 0
+      needs_ac = !@progressive || first > 0
+      parts.each() do |part|
+        raise ArgumentError.new("a damaged JPEG") if needs_dc && part.dc() == nil || needs_ac && part.ac() == nil
+      end
+      @count = 0
+      @bits = 0
+      @run = 0
+      alone = parts.length() == 1 ? parts[0] : nil
+      wide = @mcus_wide
+      total = @mcus_wide * @mcus_high
+      if alone != nil
+        # A part by itself has only the blocks that show, not whole MCUs.
+        wide = ((@width * alone.across() + @across - 1) / @across + 7) / 8
+        total = wide * (((@height * alone.down() + @down - 1) / @down + 7) / 8)
+      end
+      size = @data.bytesize()
+      index = 0
+      while index < total
+        if @restart > 0 && index > 0 && index % @restart == 0
+          self.restart(parts)
+        end
+        # Nothing left to read: a cut-off file.
+        break if @position >= size && @count <= 0
+        if alone != nil
+          self.read_block(alone, (index / wide) * alone.wide() + index % wide, first, last, high, low)
+        else
+          column = index % wide
+          row = index / wide
+          parts.each() do |part|
+            (0...part.down()).each() do |down|
+              (0...part.across()).each() do |across|
+                block = (row * part.down() + down) * part.wide() + column * part.across() + across
+                self.read_block(part, block, first, last, high, low)
+              end
+            end
+          end
+        end
+        index += 1
+      end
+      nil
+    end
+
+    # Past the next restart marker, with everything carried between blocks forgotten.
+    def restart(parts: Array)
+      @count = 0
+      @bits = 0
+      @run = 0
+      parts.each() do |part| part.last = 0 end
+      size = @data.bytesize()
+      while @position + 1 < size
+        if @data.getbyte(@position) == 255
+          kind = @data.getbyte(@position + 1)
+          if kind >= 208 && kind <= 215
+            @position += 2
+            return nil
+          end
+          return nil if kind != 0 && kind != 255
+        end
+        @position += 1
+      end
+    end
+
+    def read_block(part: TerminalProgram::JpegPart, block: Int, first: Int, last: Int, high: Int, low: Int)
+      return self.baseline_block(part, block) unless @progressive
+      if first == 0
+        at = block * @kept
+        if high == 0
+          part.last = part.last() + self.signed(self.symbol(part.dc()) & 15)
+          part.coefficients()[at] = part.last() * (1 << low)
+        elsif self.take(1) == 1
+          part.coefficients()[at] = part.coefficients()[at] + (1 << low)
+        end
+      elsif high == 0
+        self.detail(part, block * 64, first, last, low)
+      else
+        self.refine(part, block * 64, first, last, low)
+      end
+    end
+
+    def baseline_block(part: TerminalProgram::JpegPart, index: Int)
+      size = @size
+      block = @block
+      quant = @quants[part.quant()]
+      raise ArgumentError.new("a damaged JPEG") if quant == nil
+      part.last = part.last() + self.signed(self.symbol(part.dc()) & 15)
+      codes = part.ac()
+      used = nil
+      at = 1
+      while at < 64
+        symbol = self.symbol(codes)
+        bits = symbol & 15
+        if bits == 0
+          break if symbol < 240
+          at += 16
+          next
+        end
+        at += symbol >> 4
+        break if at > 63
+        place = ZIGZAG[at]
+        if (place & 7) < size && (place >> 3) < size
+          block[place] = self.signed(bits) * quant[at]
+          if used == nil
+            used = [place]
+          else
+            used.push(place)
+          end
+        else
+          self.take(bits)
+        end
+        at += 1
+      end
+      block[0] = part.last() * quant[0]
+      self.place_block(part, index, block, used == nil)
+      block[0] = 0
+      used.each() do |place| block[place] = 0 end unless used == nil
+    end
+
+    def detail(part: TerminalProgram::JpegPart, base: Int, first: Int, last: Int, low: Int)
+      if @run > 0
+        @run -= 1
+        return nil
+      end
+      coefficients = part.coefficients()
+      codes = part.ac()
+      at = first
+      while at <= last
+        symbol = self.symbol(codes)
+        bits = symbol & 15
+        skip = symbol >> 4
+        if bits == 0
+          if skip < 15
+            @run = (1 << skip) - 1 + self.take(skip)
+            return nil
+          end
+          at += 16
+        else
+          at += skip
+          return nil if at > 63
+          coefficients[base + ZIGZAG[at]] = self.signed(bits) * (1 << low)
+          at += 1
+        end
+      end
+    end
+
+    def refine(part: TerminalProgram::JpegPart, base: Int, first: Int, last: Int, low: Int)
+      coefficients = part.coefficients()
+      step = 1 << low
+      at = first
+      if @run == 0
+        while at <= last
+          symbol = self.symbol(part.ac())
+          skip = symbol >> 4
+          value = 0
+          if (symbol & 15) == 0
+            if skip < 15
+              @run = (1 << skip) + self.take(skip)
+              break
+            end
+          else
+            value = self.take(1) == 1 ? step : 0 - step
+          end
+          while at <= last
+            place = base + ZIGZAG[at]
+            at += 1
+            if coefficients[place] != 0
+              self.correct(coefficients, place, step)
+            elsif skip == 0
+              coefficients[place] = value
+              break
+            else
+              skip -= 1
+            end
+          end
+        end
+      end
+      return nil if @run == 0
+      while at <= last
+        place = base + ZIGZAG[at]
+        self.correct(coefficients, place, step) if coefficients[place] != 0
+        at += 1
+      end
+      @run -= 1
+    end
+
+    # One more bit of a value that's already known not to be 0.
+    def correct(coefficients: Array, place: Int, step: Int)
+      return nil if self.take(1) == 0
+      value = coefficients[place]
+      return nil if (value.abs() & step) != 0
+      coefficients[place] = value > 0 ? value + step : value - step
+    end
+
+    # Pixels
+
+    def finish_progressive()
+      kept = @kept
+      block = @block
+      @parts.each() do |part|
+        quant = @quants[part.quant()]
+        raise ArgumentError.new("a damaged JPEG") if quant == nil
+        coefficients = part.coefficients()
+        (0...part.wide() * part.high()).each() do |index|
+          base = index * kept
+          flat = true
+          block[0] = coefficients[base] * quant[0]
+          if kept == 64
+            at = 1
+            while at < 64
+              place = ZIGZAG[at]
+              value = coefficients[base + place]
+              flat = false if value != 0
+              block[place] = value * quant[at]
+              at += 1
+            end
+          end
+          self.place_block(part, index, block, flat)
+        end
+      end
+    end
+
+    # Turns a block's frequencies into samples, at @size a side.
+    def place_block(part: TerminalProgram::JpegPart, index: Int, block: Array, flat: Bool)
+      size = @size
+      stride = part.wide() * size
+      samples = part.samples()
+      start = (index / part.wide()) * size * stride + (index % part.wide()) * size
+      if flat || size == 1
+        value = block[0] / 8 + 128
+        y = 0
+        while y < size
+          x = 0
+          while x < size
+            samples[start + x] = value
+            x += 1
+          end
+          start += stride
+          y += 1
+        end
+        return nil
+      end
+      basis = @basis
+      half = @half
+      column = 0
+      while column < size
+        # A column with nothing below its first row is one value all the way down.
+        busy = false
+        row = 1
+        while row < size
+          if block[row * 8 + column] != 0
+            busy = true
+            break
+          end
+          row += 1
+        end
+        y = 0
+        if busy
+          while y < size
+            total = 0.0
+            row = 0
+            while row < size
+              value = block[row * 8 + column]
+              total += basis[y * size + row] * value if value != 0
+              row += 1
+            end
+            half[y * size + column] = total
+            y += 1
+          end
+        else
+          value = block[column] * basis[0]
+          while y < size
+            half[y * size + column] = value
+            y += 1
+          end
+        end
+        column += 1
+      end
+      y = 0
+      while y < size
+        line = y * size
+        x = 0
+        while x < size
+          total = 128.5
+          column = 0
+          while column < size
+            total += basis[x * size + column] * half[line + column]
+            column += 1
+          end
+          samples[start + x] = total.to_i()
+          x += 1
+        end
+        start += stride
+        y += 1
+      end
+      nil
+    end
+
+    def self.clamp(value: Int) -> Int = value < 0 ? 0 : (value > 255 ? 255 : value)
+
+    # The samples as an RGBA picture, not turned yet.
+    def colors() -> TerminalProgram::Image
+      size = @size
+      width = (@width * size + 7) / 8
+      height = (@height * size + 7) / 8
+      pixels = Array.new(width * height * 4, 255)
+      parts = @parts
+      many = parts.length()
+      # 3 parts are YCbCr unless Adobe's marker says RGB; 4 are inverted CMYK, or YCCK.
+      mixed = many == 3 && @adobe != 0 || many == 4 && @adobe == 2
+      planes = parts.map() do |part| part.samples() end
+      strides = parts.map() do |part| part.wide() * size end
+      steps = parts.map() do |part|
+        (0...width).map() do |x| x * part.across() / @across end
+      end
+      at = 0
+      (0...height).each() do |y|
+        starts = (0...many).map() do |index| (y * parts[index].down() / @down) * strides[index] end
+        if many == 1
+          plane = planes[0]
+          start = starts[0]
+          x = 0
+          while x < width
+            gray = plane[start + x]
+            gray = gray < 0 ? 0 : (gray > 255 ? 255 : gray)
+            pixels[at] = gray
+            pixels[at + 1] = gray
+            pixels[at + 2] = gray
+            at += 4
+            x += 1
+          end
+          next
+        end
+        plane0, plane1, plane2 = planes.take(3)
+        steps0, steps1, steps2 = steps.take(3)
+        start0, start1, start2 = starts.take(3)
+        x = 0
+        while x < width
+          red = plane0[start0 + steps0[x]]
+          green = plane1[start1 + steps1[x]]
+          blue = plane2[start2 + steps2[x]]
+          if mixed
+            light = red << 16
+            cb = green - 128
+            cr = blue - 128
+            red = (light + 91881 * cr + 32768) >> 16
+            green = (light - 22554 * cb - 46802 * cr + 32768) >> 16
+            blue = (light + 116130 * cb + 32768) >> 16
+          end
+          if many == 4 && mixed
+            red = 255 - red
+            green = 255 - green
+            blue = 255 - blue
+          end
+          pixels[at] = red < 0 ? 0 : (red > 255 ? 255 : red)
+          pixels[at + 1] = green < 0 ? 0 : (green > 255 ? 255 : green)
+          pixels[at + 2] = blue < 0 ? 0 : (blue > 255 ? 255 : blue)
+          if many == 4
+            black = TerminalProgram::JpegReader.clamp(planes[3][starts[3] + steps[3][x]])
+            pixels[at] = pixels[at] * black / 255
+            pixels[at + 1] = pixels[at + 1] * black / 255
+            pixels[at + 2] = pixels[at + 2] * black / 255
+          end
+          at += 4
+          x += 1
+        end
+      end
+      TerminalProgram::Image.new(width, height, pixels)
+    end
+
+    # The way up the camera said, after shrinking what's no longer needed.
+    def turned(image: TerminalProgram::Image) -> TerminalProgram::Image
+      sideways = @turn > 4
+      image = sideways ? image.fit(@max_height, @max_width) : image.fit(@max_width, @max_height)
+      return image if @turn == 1
+      width = sideways ? image.height() : image.width()
+      height = sideways ? image.width() : image.height()
+      right = image.width() - 1
+      bottom = image.height() - 1
+      from = image.pixels()
+      pixels = Array.new(width * height * 4, 0)
+      at = 0
+      (0...height).each() do |y|
+        (0...width).each() do |x|
+          source = case @turn
+                   when 2 then [right - x, y]
+                   when 3 then [right - x, bottom - y]
+                   when 4 then [x, bottom - y]
+                   when 5 then [y, x]
+                   when 6 then [y, bottom - x]
+                   when 7 then [right - y, bottom - x]
+                   else [right - y, x]
+                   end
+          start = (source[1] * image.width() + source[0]) * 4
+          pixels[at] = from[start]
+          pixels[at + 1] = from[start + 1]
+          pixels[at + 2] = from[start + 2]
+          pixels[at + 3] = from[start + 3]
+          at += 4
+        end
+      end
+      TerminalProgram::Image.new(width, height, pixels)
+    end
+  end
+end
