@@ -62,7 +62,7 @@ module TerminalProgram
 
   ## An image as RGBA pixels, drawn in the terminal with the Kitty graphics protocol, iTerm2's
   ## inline images or Sixel, or as half-block characters where none of them work. Read one
-  ## from a PNG, or make one from pixels.
+  ## from a PNG, JPEG or GIF, or make one from pixels, and put it in a view with a `Picture`.
   ##
   ## ```ruby
   ## require_cut "terminal_program"
@@ -91,12 +91,75 @@ module TerminalProgram
       @pixels = pixels
     end
 
-    ## The image in the PNG file at `path`.
-    def self.from_file(path: String) -> TerminalProgram::Image = TerminalProgram::Image.from_png(File.read(path))
+    ## The image in the PNG, JPEG or GIF file at `path` (see `decode`).
+    def self.from_file(path: String, max_width = nil, max_height = nil) -> TerminalProgram::Image
+      TerminalProgram::Image.decode(File.read(path), max_width, max_height)
+    end
+
+    ## An image from PNG, JPEG or GIF bytes, whichever `data` is: any PNG, baseline and
+    ## progressive JPEGs turned the way the camera was held, and a GIF's first frame. Given
+    ## the most pixels wanted across and down, it's shrunk to fit them, and a big photo is
+    ## read several times faster. Raises `ArgumentError` for anything it can't read.
+    ##
+    ## ```ruby
+    ## require_cut "terminal_program"
+    ##
+    ## png = TerminalProgram::Image.new(4, 2).to_png()
+    ## image = TerminalProgram::Image.decode(png, 2, 2)
+    ## [image.width(), image.height()]   # => [2, 1]
+    ## ```
+    def self.decode(data: String, max_width = nil, max_height = nil) -> TerminalProgram::Image
+      format = TerminalProgram::Image.format(data)
+      raise ArgumentError.new("not a PNG, JPEG or GIF") if format == nil
+      begin
+        case format
+        when :png then TerminalProgram::Image.from_png(data, max_width, max_height)
+        when :jpeg then TerminalProgram::JpegReader.new(data, max_width, max_height).read()
+        else TerminalProgram::GifReader.new(data).read().fit(max_width, max_height)
+        end
+      rescue problem: ArgumentError
+        raise problem
+      rescue problem: StandardError
+        raise ArgumentError.new("a damaged #{format.to_s().upcase()}")
+      end
+    end
+
+    ## What kind of picture `data` starts as, `:png`, `:jpeg` or `:gif`, or nil.
+    def self.format(data: String)
+      return :png if data.byteslice(0, 8) == SIGNATURE
+      return :jpeg if data.getbyte(0) == 255 && data.getbyte(1) == 216 && data.getbyte(2) == 255
+      return :gif if ["GIF87a", "GIF89a"].include?(data.byteslice(0, 6))
+      nil
+    end
+
+    # The most pixels a picture may have, so a small file can't fill the memory.
+    MOST = 64000000
+
+    def self.check_size(width: Int, height: Int)
+      raise ArgumentError.new("a picture without a size") if width < 1 || height < 1
+      raise ArgumentError.new("a picture too big to read") if width * height > MOST
+    end
+
+    # What to multiply `width` and `height` by to fit both limits, at most 1.
+    def self.fit_scale(width: Int, height: Int, max_width, max_height) -> Float
+      scale = 1.0
+      scale = [scale, max_width.to_f() / width].min() if max_width != nil
+      scale = [scale, max_height.to_f() / height].min() if max_height != nil
+      scale
+    end
+
+    ## The image shrunk to at most `max_width` by `max_height` pixels, keeping its shape;
+    ## nil is no limit. One that fits already is returned as it is.
+    def fit(max_width, max_height) -> TerminalProgram::Image
+      scale = TerminalProgram::Image.fit_scale(@width, @height, max_width, max_height)
+      return self if scale >= 1.0
+      self.resize([(@width * scale).round(), 1].max(), [(@height * scale).round(), 1].max())
+    end
 
     ## An image from PNG bytes: any color type and bit depth, interlaced or not, with
-    ## transparency. Raises `ArgumentError` for data that isn't a PNG it can read.
-    def self.from_png(data: String) -> TerminalProgram::Image
+    ## transparency, shrunk to fit `max_width` by `max_height` when they're given. Raises
+    ## `ArgumentError` for data that isn't a PNG it can read.
+    def self.from_png(data: String, max_width = nil, max_height = nil) -> TerminalProgram::Image
       raise ArgumentError.new("not a PNG") unless data.byteslice(0, 8) == SIGNATURE
       position = 8
       header = nil
@@ -123,6 +186,7 @@ module TerminalProgram
       raise ArgumentError.new("a PNG without a header") if header == nil
       width = TerminalProgram::Image.bytes_u32(header, 0)
       height = TerminalProgram::Image.bytes_u32(header, 4)
+      TerminalProgram::Image.check_size(width, height)
       depth = header[8]
       color = header[9]
       channels = {0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4}[color]
@@ -130,10 +194,18 @@ module TerminalProgram
       raise ArgumentError.new("a palette PNG without a palette") if color == 3 && palette == nil
       bits = channels * depth
       step = [bits / 8, 1].max()
-      passes = header[12] == 1 ? ADAM7 : [[0, 0, 1, 1]]
+      whole = header[12] == 0
+      passes = whole ? [[0, 0, 1, 1]] : ADAM7
+      # Shrinking a lot, every pixel has to be unpacked but only some have to be looked at:
+      # two for each wanted, both ways, so there's still something to average.
+      scale = TerminalProgram::Image.fit_scale(width, height, max_width, max_height)
+      every = whole ? [(0.5 / scale).to_i(), 1].max() : 1
       limit = height * (width * 8 + 1) + 1024
       raw = Zlib.inflate(compressed.to_s(), limit)
-      pixels = Array.new(width * height * 4, 0)
+      kept_width = (width + every - 1) / every
+      kept_height = (height + every - 1) / every
+      pixels = Array.new(kept_width * kept_height * 4, 0)
+      simple = depth == 8 && (color == 6 || color == 2 && transparency == nil)
       offset = 0
       passes.each() do |pass|
         across = (width - pass[0] + pass[2] - 1) / pass[2]
@@ -144,22 +216,44 @@ module TerminalProgram
         (0...down).each() do |row|
           filter = raw.getbyte(offset)
           line = raw.byteslice(offset + 1, row_bytes).unpack("C*")
+          raise ArgumentError.new("a PNG cut short") if filter == nil || line.length() < row_bytes
           offset += row_bytes + 1
           TerminalProgram::Image.unfilter(line, previous, step, filter)
-          y = pass[1] + row * pass[3]
-          (0...across).each() do |column|
-            x = pass[0] + column * pass[2]
+          previous = line
+          next if row % every != 0
+          y = (pass[1] + row * pass[3]) / every
+          if whole && simple
+            TerminalProgram::Image.copy_row(line, pixels, y * kept_width * 4, channels, every * channels)
+            next
+          end
+          column = 0
+          while column < across
+            x = (pass[0] + column * pass[2]) / every
             rgba = TerminalProgram::Image.decode_pixel(line, column, depth, color, channels, palette, transparency)
-            at = (y * width + x) * 4
+            at = (y * kept_width + x) * 4
             pixels[at] = rgba[0]
             pixels[at + 1] = rgba[1]
             pixels[at + 2] = rgba[2]
             pixels[at + 3] = rgba[3]
+            column += every
           end
-          previous = line
         end
       end
-      TerminalProgram::Image.new(width, height, pixels)
+      TerminalProgram::Image.new(kept_width, kept_height, pixels).fit(max_width, max_height)
+    end
+
+    # Every `step` bytes of an 8-bit RGB or RGBA row, as RGBA from `at`.
+    def self.copy_row(line: Array, pixels: Array, at: Int, channels: Int, step: Int)
+      size = line.length()
+      from = 0
+      while from < size
+        pixels[at] = line[from]
+        pixels[at + 1] = line[from + 1]
+        pixels[at + 2] = line[from + 2]
+        pixels[at + 3] = channels == 4 ? line[from + 3] : 255
+        from += step
+        at += 4
+      end
     end
 
     def self.u32(data: String, at: Int) -> Int = TerminalProgram::Image.bytes_u32(data.byteslice(at, 4).unpack("C*"), 0)
@@ -170,29 +264,54 @@ module TerminalProgram
 
     # Undoes a PNG row filter in place: `step` is the bytes per whole pixel.
     def self.unfilter(line: Array, previous: Array, step: Int, filter: Int)
-      return nil if filter == 0
-      (0...line.length()).each() do |index|
-        left = index >= step ? line[index - step] : 0
-        up = previous[index]
-        corner = index >= step ? previous[index - step] : 0
-        predicted = case filter
-                    when 1 then left
-                    when 2 then up
-                    when 3 then (left + up) / 2
-                    when 4 then TerminalProgram::Image.paeth(left, up, corner)
-                    else raise ArgumentError.new("unknown PNG filter #{filter}")
-                    end
-        line[index] = (line[index] + predicted) & 255
+      size = line.length()
+      case filter
+      when 0 then nil
+      when 1
+        at = step
+        while at < size
+          line[at] = (line[at] + line[at - step]) & 255
+          at += 1
+        end
+      when 2
+        at = 0
+        while at < size
+          line[at] = (line[at] + previous[at]) & 255
+          at += 1
+        end
+      when 3
+        at = 0
+        while at < size
+          left = at >= step ? line[at - step] : 0
+          line[at] = (line[at] + (left + previous[at]) / 2) & 255
+          at += 1
+        end
+      when 4
+        at = 0
+        while at < size
+          if at < step
+            line[at] = (line[at] + previous[at]) & 255
+          else
+            left = line[at - step]
+            up = previous[at]
+            corner = previous[at - step]
+            to_left = up > corner ? up - corner : corner - up
+            to_up = left > corner ? left - corner : corner - left
+            to_corner = left + up - corner - corner
+            to_corner = 0 - to_corner if to_corner < 0
+            predicted = if to_left <= to_up && to_left <= to_corner
+              left
+            else
+              to_up <= to_corner ? up : corner
+            end
+            line[at] = (line[at] + predicted) & 255
+          end
+          at += 1
+        end
+      else
+        raise ArgumentError.new("unknown PNG filter #{filter}")
       end
-    end
-
-    def self.paeth(left: Int, up: Int, corner: Int) -> Int
-      estimate = left + up - corner
-      to_left = (estimate - left).abs()
-      to_up = (estimate - up).abs()
-      to_corner = (estimate - corner).abs()
-      return left if to_left <= to_up && to_left <= to_corner
-      to_up <= to_corner ? up : corner
+      nil
     end
 
     # Sample `index` of a row of `depth`-bit samples, unscaled.
@@ -315,31 +434,41 @@ module TerminalProgram
       TerminalProgram::Image.new(width, height, out)
     end
 
-    ## How many rows `columns` cells wide keeps the image's shape, for cells twice as tall
-    ## as wide.
-    def rows_for(columns: Int) -> Int = [(@height * columns + @width - 1) / (@width * 2), 1].max()
+    ## How many rows `columns` cells wide keeps the image's shape, for cells `cell_width` by
+    ## `cell_height` pixels: twice as tall as wide, unless an `ImagesMsg` says otherwise.
+    def rows_for(columns: Int, cell_width: Int = 1, cell_height: Int = 2) -> Int
+      [(@height * columns * cell_width + @width * cell_height / 2 - 1) / (@width * cell_height), 1].max()
+    end
+
+    ## The part of the image `width` by `height` pixels from column `x` and row `y`.
+    def crop(x: Int, y: Int, width: Int, height: Int) -> TerminalProgram::Image
+      raise ArgumentError.new("the part is outside the image") if x < 0 || y < 0 || x + width > @width || y + height > @height
+      out = (y...y + height).map() do |row| @pixels.slice((row * @width + x) * 4, width * 4) end.flatten()
+      TerminalProgram::Image.new(width, height, out)
+    end
 
     ## The image as `rows` lines of `columns` half-block characters, two pixels to a cell,
     ## colored for `TerminalPaint.profile`. Put them in a view anywhere text goes.
-    def half_blocks(columns: Int, rows: Int) -> Array[String]
+    def half_blocks(columns: Int, rows: Int) -> Array[String] = self.half_block_cells(columns, rows).map() do |row| row.join("") end
+
+    # The same, a String for each cell.
+    def half_block_cells(columns: Int, rows: Int) -> Array
       scaled = self.resize(columns, rows * 2)
       (0...rows).map() do |row|
-        line = StringBuilder.new()
-        (0...columns).each() do |x|
+        (0...columns).map() do |x|
           top = scaled.pixel(x, row * 2)
           bottom = scaled.pixel(x, row * 2 + 1)
           if top[3] < 128 && bottom[3] < 128
-            line.append(" ")
+            " "
           elsif top[3] < 128
-            line.append(TerminalPaint::Style.new().foreground(TerminalProgram::Image.hex(bottom)).render("▄"))
+            TerminalPaint::Style.new().foreground(TerminalProgram::Image.hex(bottom)).render("▄")
           elsif bottom[3] < 128
-            line.append(TerminalPaint::Style.new().foreground(TerminalProgram::Image.hex(top)).render("▀"))
+            TerminalPaint::Style.new().foreground(TerminalProgram::Image.hex(top)).render("▀")
           else
             style = TerminalPaint::Style.new().foreground(TerminalProgram::Image.hex(top)).background(TerminalProgram::Image.hex(bottom))
-            line.append(style.render("▀"))
+            style.render("▀")
           end
         end
-        line.to_s()
       end
     end
 
@@ -381,7 +510,7 @@ module TerminalProgram
     end
 
     ## The Sixel sequence that shows the image at the cursor, `columns` by `rows` cells of
-    ## `cell_width` by `cell_height` pixels (see `request_cell_size`), in 216 colors.
+    ## `cell_width` by `cell_height` pixels (see `request_cell_size`), in 216 colors, dithered.
     def sixel(columns: Int, rows: Int, cell_width: Int = 10, cell_height: Int = 20) -> String
       width = columns * cell_width
       height = rows * cell_height
@@ -399,7 +528,7 @@ module TerminalProgram
           (0...width).each() do |x|
             at = (y * width + x) * 4
             next if scaled.pixels()[at + 3] < 128
-            color = TerminalProgram::Image.cube(scaled.pixels()[at], scaled.pixels()[at + 1], scaled.pixels()[at + 2])
+            color = TerminalProgram::Image.cube(scaled.pixels()[at], scaled.pixels()[at + 1], scaled.pixels()[at + 2], BAYER[(y & 3) * 4 + (x & 3)])
             rows_by_color[color] = Array.new(width, 0) unless rows_by_color.key?(color)
             rows_by_color[color][x] = rows_by_color[color][x] | (1 << offset)
           end
@@ -424,9 +553,13 @@ module TerminalProgram
       out.to_s()
     end
 
+    # How much a pixel's place in each 4 by 4 square rounds its color up, so that a shade
+    # between two of the cube's comes out as a mix of both.
+    BAYER = [8, 136, 40, 168, 200, 72, 232, 104, 56, 184, 24, 152, 248, 120, 216, 88]
+
     # The index in a 6x6x6 color cube.
-    def self.cube(red: Int, green: Int, blue: Int) -> Int
-      ((red * 5 + 127) / 255) * 36 + ((green * 5 + 127) / 255) * 6 + (blue * 5 + 127) / 255
+    def self.cube(red: Int, green: Int, blue: Int, round: Int = 127) -> Int
+      ((red * 5 + round) / 255) * 36 + ((green * 5 + round) / 255) * 6 + (blue * 5 + round) / 255
     end
 
     # A row of sixel bit patterns, run-length encoded.
@@ -446,9 +579,10 @@ module TerminalProgram
 
     ## The image protocol the terminal speaks, by its environment: `:kitty` in Kitty and
     ## Ghostty, `:iterm` in iTerm2 and WezTerm, `:sixel` in foot, mlterm and terminals whose
-    ## TERM says so, and `:half_blocks` elsewhere. A `DeviceAttributesMsg` with `sixel?` is
-    ## a surer sign of Sixel.
+    ## TERM says so, and `:half_blocks` elsewhere and in tmux. It's a guess, and wrong over
+    ## SSH: `request_images` asks the terminal.
     def self.protocol() -> Symbol
+      return :half_blocks if ENV["TMUX"] != nil
       term = ENV["TERM"] || ""
       program = ENV["TERM_PROGRAM"] || ""
       return :kitty if ENV["KITTY_WINDOW_ID"] != nil || term == "xterm-kitty" || program == "ghostty"
@@ -466,6 +600,6 @@ module TerminalProgram
     TerminalProgram::Cmd.new(:image, [image, x, y, columns, rows, id, protocol || TerminalProgram::Image.protocol()])
   end
 
-  ## Takes image `id` off the screen.
+  ## Takes image `id`, shown with `show_image`, off the screen.
   def self.hide_image(id: Int = 1) -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:hide_image, [id])
 end

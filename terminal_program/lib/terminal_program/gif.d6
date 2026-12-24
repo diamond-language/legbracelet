@@ -1,0 +1,150 @@
+module TerminalProgram
+  # Reads a GIF's first frame.
+  class GifReader
+    def initialize(data: String)
+      @data = data
+    end
+
+    def byte(at: Int) -> Int = @data.getbyte(at) || 0
+    def u16(at: Int) -> Int = self.byte(at) | (self.byte(at + 1) << 8)
+
+    def read() -> TerminalProgram::Image
+      width = self.u16(6)
+      height = self.u16(8)
+      TerminalProgram::Image.check_size(width, height)
+      flags = self.byte(10)
+      at = 13
+      palette = nil
+      if (flags & 128) != 0
+        count = 2 << (flags & 7)
+        palette = @data.byteslice(at, count * 3)
+        at += count * 3
+      end
+      clear = nil
+      size = @data.bytesize()
+      while at < size
+        kind = self.byte(at)
+        if kind == 33
+          clear = self.byte(at + 6) if self.byte(at + 1) == 249 && (self.byte(at + 3) & 1) == 1
+          at += 2
+          at += self.byte(at) + 1 while self.byte(at) > 0
+          at += 1
+        elsif kind == 44
+          return self.frame(at + 1, width, height, palette, clear)
+        else
+          break
+        end
+      end
+      raise ArgumentError.new("a GIF without a picture")
+    end
+
+    def frame(at: Int, width: Int, height: Int, palette, clear) -> TerminalProgram::Image
+      left = self.u16(at)
+      top = self.u16(at + 2)
+      across = self.u16(at + 4)
+      down = self.u16(at + 6)
+      flags = self.byte(at + 8)
+      at += 9
+      TerminalProgram::Image.check_size(across, down)
+      if (flags & 128) != 0
+        count = 2 << (flags & 7)
+        palette = @data.byteslice(at, count * 3)
+        at += count * 3
+      end
+      raise ArgumentError.new("a GIF without colors") if palette == nil
+      colors = palette.unpack("C*")
+      indexes = self.unpack_codes(at, across * down)
+      rows = (0...down).to_a()
+      if (flags & 64) != 0
+        rows = [[0, 8], [4, 8], [2, 4], [1, 2]].map() do |pass|
+          rows.select() do |row| row % pass[1] == pass[0] end
+        end.flatten()
+      end
+      pixels = Array.new(width * height * 4, 0)
+      index = 0
+      rows.each() do |row|
+        y = top + row
+        x = left
+        while x < left + across
+          break if index >= indexes.length()
+          color = indexes[index]
+          index += 1
+          if color != clear && x < width && y < height && color * 3 + 2 < colors.length()
+            to = (y * width + x) * 4
+            pixels[to] = colors[color * 3]
+            pixels[to + 1] = colors[color * 3 + 1]
+            pixels[to + 2] = colors[color * 3 + 2]
+            pixels[to + 3] = 255
+          end
+          x += 1
+        end
+      end
+      TerminalProgram::Image.new(width, height, pixels)
+    end
+
+    # At most `limit` color numbers from the LZW data at `at`.
+    def unpack_codes(at: Int, limit: Int) -> Array
+      start = self.byte(at)
+      raise ArgumentError.new("a damaged GIF") if start < 1 || start > 8
+      at += 1
+      reset = 1 << start
+      # Each code is the one before it and a last color.
+      before = Array.new(4096, -1)
+      ends = Array.new(4096, 0)
+      (0...reset).each() do |code| ends[code] = code end
+      following = reset + 2
+      length = start + 1
+      last = -1
+      first = 0
+      bits = 0
+      count = 0
+      left = self.byte(at)
+      at += 1
+      out = []
+      stack = []
+      while out.length() < limit
+        while count < length
+          if left == 0
+            left = self.byte(at)
+            at += 1
+            return out if left == 0
+          end
+          bits = bits | (self.byte(at) << count)
+          at += 1
+          left -= 1
+          count += 8
+        end
+        code = bits & ((1 << length) - 1)
+        bits = bits >> length
+        count -= length
+        if code == reset
+          following = reset + 2
+          length = start + 1
+          last = -1
+          next
+        end
+        return out if code == reset + 1 || code > following || last == -1 && code >= reset
+        walk = code
+        if code == following
+          stack.push(first)
+          walk = last
+        end
+        while walk >= reset
+          stack.push(ends[walk])
+          walk = before[walk]
+        end
+        first = ends[walk]
+        out.push(first)
+        out.push(stack.pop()) while !stack.empty?()
+        if last != -1 && following < 4096
+          before[following] = last
+          ends[following] = first
+          following += 1
+          length += 1 if following == (1 << length) && length < 12
+        end
+        last = code
+      end
+      out
+    end
+  end
+end

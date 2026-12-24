@@ -359,6 +359,41 @@ rescue problem: ArgumentError
 end)
 check("shrink averages", [42, 42, 42, 255], gradient.resize(2, 2).pixel(0, 0))
 check("shrink ignores transparent color", [0, 0, 255, 127], gradient.resize(2, 2).pixel(1, 1))
+["jpeg_420.jpg", "jpeg_progressive.jpg", "jpeg_gray.jpg", "jpeg_cmyk.jpg", "jpeg_turned.jpg", "gif_plain.gif", "gif_interlaced.gif"].each() do |name|
+  decoded = TerminalProgram::Image.from_file("#{fixtures}/#{name}")
+  expected = File.read("#{fixtures}/#{name.split(".")[0]}.rgba").unpack("C*")
+  size = name.include?("turned") ? [16, 24] : [24, 16]
+  check("#{name} size", size, [decoded.width(), decoded.height()])
+  # Smooth color between chroma samples is each reader's own choice, so not every value is equal.
+  off = decoded.pixels().zip(expected).map() do |pair| (pair[0] - pair[1]).abs() end
+  check("#{name} pixels", true, off.sum() < expected.length() * (name.include?("420") ? 4 : 1) && off.max() < (name.include?("420") ? 40 : 8))
+end
+[["jpeg_420.jpg", 6, 4], ["jpeg_progressive.jpg", 3, 2], ["jpeg_turned.jpg", 4, 6], ["gif_plain.gif", 12, 8], ["rgba8.png", 3, 2]].each() do |row|
+  small = TerminalProgram::Image.from_file("#{fixtures}/#{row[0]}", row[1], row[2])
+  check("#{row[0]} shrunk", true, small.width() <= row[1] && small.height() <= row[2] && (small.width() == row[1] || small.height() == row[2]))
+end
+small = TerminalProgram::Image.from_file("#{fixtures}/jpeg_420.jpg", 6, 4)
+check("shrunk colors", true, small.pixel(3, 0)[0] > 180 && small.pixel(3, 3)[2] > 180)
+jpeg = File.read("#{fixtures}/jpeg_420.jpg")
+check("a cut-off jpeg shows what there is", 24, TerminalProgram::Image.decode(jpeg.byteslice(0, jpeg.bytesize() - 40)).width())
+refused = ["not a picture", "", "RIFF0000WEBPVP8 ", jpeg.byteslice(0, 30), "GIF89a", "GIF89a\x01\x00\x01\x00\x00\x00\x00,",
+  File.read("#{fixtures}/rgba8.png").byteslice(0, 60)].reject() do |data|
+  begin
+    TerminalProgram::Image.decode(data)
+    false
+  rescue problem: ArgumentError
+    true
+  end
+end
+check("what isn't a whole picture is refused", 0, refused.length())
+check("a picture too big is refused", true, begin
+  TerminalProgram::Image.decode("GIF89a\xff\xff\xff\xff\x00\x00\x00")
+  false
+rescue problem: ArgumentError
+  problem.message().include?("too big")
+end)
+check("crop", [85, 85, 85, 255, 170, 170, 170, 255], gradient.crop(1, 0, 2, 1).pixels())
+check("rows for real cells", 2, TerminalProgram::Image.new(100, 40).rows_for(10, 10, 20))
 check("grow repeats", [255, 0, 0, 255], gradient.resize(8, 4).pixel(1, 3))
 check("rows for", 1, gradient.rows_for(4))
 TerminalPaint.use_profile(:true_color)
@@ -423,6 +458,98 @@ end
 out = TerminalProgram::Recorder.new()
 TerminalProgram::Program.new(Pictured.new(gradient), {"input": "q", "output": out, "signals": false, "paste": false}).run()
 check("images through the program", true, out.text().include?("\e7\r\e]1337;File=inline=1;"))
+
+# Pictures in the text of a view.
+square = TerminalProgram::Image.new(4, 4, (0...16).map() do |n| [n * 17, 0, 255 - n * 17, 255] end.flatten())
+picture = TerminalProgram::Picture.new(258, square, 4, 2)
+check("picture size", [4, 2], TerminalPaint.size(picture.view()))
+check("picture id is a color", true, picture.lines()[0].start_with?("\e[38;2;0;1;2m" + TerminalProgram::PLACEHOLDER))
+check("a wide picture", 200, TerminalPaint.width(TerminalProgram::Picture.new(1, square, 200, 1).view()))
+check("blank", "a    b", TerminalPaint.strip(TerminalProgram::Picture.blank("a" + picture.lines()[0] + "b")))
+check("too many rows", true, begin
+  TerminalProgram::Picture.new(1, square, 1, 86)
+  false
+rescue problem: ArgumentError
+  true
+end)
+def drawn(renderer, out, view: String) -> String
+  before = out.text().length()
+  renderer.draw(view, 80, 24)
+  out.text().slice(before, out.text().length() - before)
+end
+def picture_renderer(protocol: Symbol, tmux: Bool = false) -> Array
+  out = TerminalProgram::Recorder.new()
+  renderer = TerminalProgram::Renderer.new(out)
+  renderer.picture_protocol(protocol, [4, 6], tmux)
+  [renderer, out]
+end
+view = "top\n> #{picture.lines()[0]} <\n> #{picture.lines()[1]} <"
+out = TerminalProgram::Recorder.new()
+renderer = TerminalProgram::Renderer.new(out)
+renderer.load_picture(picture)
+check("blank until the terminal says", false, drawn(renderer, out, view).include?(TerminalProgram::PLACEHOLDER))
+renderer.picture_protocol(:kitty, [4, 6])
+sent = drawn(renderer, out, view)
+check("kitty gets the image, its size and the cells", true, sent.start_with?("\e_Ga=t,f=32,o=z,s=4,v=4,i=258,") &&
+  sent.include?("\e_Ga=p,U=1,i=258,p=1,c=4,r=2,q=2\e\\") && sent.include?(picture.lines()[1]))
+check("only once", false, drawn(renderer, out, "moved\n" + view).include?("\e_G"))
+renderer.load_picture(TerminalProgram::Picture.new(258, square, 2, 1))
+sent = drawn(renderer, out, view)
+check("another size sends no pixels", true, sent.include?("\e_Ga=p,U=1,i=258,p=1,c=2,r=1") && !sent.include?("a=t"))
+renderer.alt_screen(true)
+check("sent again to the other screen", true, drawn(renderer, out, view).include?("\e_Ga=t"))
+renderer.unload_picture(258)
+check("deleted in kitty", true, out.text().end_with?("\e_Ga=d,d=I,i=258,q=2\e\\"))
+renderer, out = picture_renderer(:kitty, true)
+renderer.load_picture(picture)
+check("through tmux", true, drawn(renderer, out, view).start_with?("\ePtmux;\e\e_Ga=t,") && out.text().include?("q=2\e\e\\\e\\"))
+renderer, out = picture_renderer(:iterm)
+renderer.load_picture(picture)
+sent = drawn(renderer, out, view)
+check("iterm strips", 3, sent.split("\e7\r\e[2C\e]1337;File=inline=1;").length())
+check("iterm strips are one row", 3, sent.split(";width=4;height=1;").length())
+check("with blanks under them", true, sent.include?("m    \e[39m <"))
+sent = drawn(renderer, out, "changed" + view.slice(3, view.length() - 3))
+check("lines that stay aren't drawn again", false, sent.include?("1337"))
+strip = Regexp.new("1337;[^:]*:([^\\x07]*)").match(drawn(renderer, out, "x\n" + view))[1]
+strip = TerminalProgram::Image.decode(Base64.decode(strip))
+check("a strip is its row of the picture", [16, 6], [strip.width(), strip.height()])
+renderer, out = picture_renderer(:sixel)
+renderer.load_picture(picture)
+check("sixel strips", 3, drawn(renderer, out, view).split("\eP0;1;0q\"1;1;16;6").length())
+check("the part that shows", true, drawn(renderer, out, TerminalPaint.truncate(picture.lines()[0], 3)).include?("\"1;1;12;6"))
+TerminalPaint.use_profile(:true_color)
+renderer, out = picture_renderer(:half_blocks)
+renderer.load_picture(picture)
+check("half block cells", 9, drawn(renderer, out, view).split("▀").length())
+TerminalPaint.use_profile(:none)
+
+# How a terminal shows images, from its answers.
+choose = TerminalProgram::Gallery.choose
+check("kitty by name", [:kitty, false], choose.call("kitty(0.48.2)", [62]))
+check("ghostty by name", [:kitty, false], choose.call("ghostty 1.2.0", [62, 22]))
+check("wezterm by name", [:iterm, false], choose.call("WezTerm 20240203", [65, 4]))
+check("sixel by attribute", [:sixel, false], choose.call("foot(1.20)", [62, 4, 22]))
+ENV.delete("TMUX")
+check("tmux's word for sixel isn't enough", [:half_blocks, false], choose.call("tmux 3.8", [1, 2, 4]))
+check("neither", [:half_blocks, false], choose.call("VTE(8000)", [61, 1]))
+class Gallant
+  def initialize(picture)
+    @picture = picture
+    @heard = []
+  end
+  def heard() = @heard
+  def init() = @picture.load()
+  def update(msg)
+    @heard.push(msg)
+    msg.is_a?(TerminalProgram::ImagesMsg) ? TerminalProgram.quit() : nil
+  end
+  def view() = @picture.view()
+end
+out = TerminalProgram::Recorder.new()
+done = TerminalProgram::Program.new(Gallant.new(picture), {"input": nil, "output": out, "signals": false, "images": :kitty}).run()
+check("the program says how", [:kitty, 10, 20], [done.heard()[-1].protocol(), done.heard()[-1].cell_width(), done.heard()[-1].cell_height()])
+check("and shows the picture", true, out.text().include?("\e_Ga=p,U=1,i=258"))
 
 # Notifications.
 check("osc9", "\e]9;CI: Build passed\a", TerminalProgram.notification("Build passed", "CI", nil, nil, false, :osc9))

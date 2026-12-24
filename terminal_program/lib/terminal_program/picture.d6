@@ -1,0 +1,284 @@
+module TerminalProgram
+  # Kitty's placeholder, a cell of a picture, and the marks on it that number its row and
+  # column: the start of Kitty's list, all of which String#display_width counts as no columns.
+  PLACEHOLDER = 1109742.chr()
+  MARKS = [773, 781, 782, 784, 786, 829, 830, 831, 838, 842, 843, 844, 848, 849, 850, 855, 859, 867, 868,
+           869, 870, 871, 872, 873, 874, 875, 876, 877, 878, 879, 1155, 1156, 1157, 1158, 1159, 1426, 1427, 1428, 1429,
+           1431, 1432, 1433, 1436, 1437, 1438, 1439, 1440, 1441, 1448, 1449, 1451, 1452, 1455, 1476, 1552, 1553, 1554,
+           1555, 1556, 1557, 1558, 1559, 1623, 1624, 1625, 1626, 1627, 1629, 1630, 1750, 1751, 1752, 1753, 1754, 1755,
+           1756, 1759, 1760, 1761, 1762, 1764, 1767, 1768, 1771, 1772].map() do |code| code.chr() end
+  MARK_NUMBERS = MARKS.zip((0...MARKS.length()).to_a()).to_h()
+
+  ## How the terminal shows images, for `request_images()`, and once by itself when the first
+  ## `Picture` is loaded: `protocol` is `:kitty`, `:iterm`, `:sixel` or `:half_blocks`
+  ## (colored characters), and a cell is `cell_width` by `cell_height` pixels, or
+  ## 10 by 20 when the terminal won't say.
+  struct ImagesMsg(protocol: Symbol, cell_width: Int, cell_height: Int)
+    ## Whether the terminal draws pixels, not only characters.
+    def pixels?() -> Bool = @protocol != :half_blocks
+  end
+
+  ## Asks the terminal how it shows images; an `ImagesMsg` answers, from the environment if
+  ## the terminal doesn't.
+  def self.request_images() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:request_images)
+
+  ## An image in the text of a view, `columns` by `rows` cells. `view()` is a block of cells
+  ## to join, pad, scroll and cut like any other text, and wherever they end up, the program
+  ## draws that part of the image. `load()` gives the program the image; until then, and in
+  ## a program without it, the cells are blank.
+  ##
+  ## `id` is 1 to 16777215, and a picture loaded with another's id replaces it. Loading one
+  ## with the same image in another size only moves it, which costs little in Kitty.
+  ##
+  ## ```ruby
+  ## require_cut "terminal_program"
+  ##
+  ## image = TerminalProgram::Image.new(40, 40)
+  ## picture = TerminalProgram::Picture.new(1, image, 6, 3)
+  ## [TerminalPaint.width(picture.view()), TerminalPaint.height(picture.view())]   # => [6, 3]
+  ## ```
+  class Picture
+    attr id: Int
+    attr image: TerminalProgram::Image
+    attr columns: Int
+    attr rows: Int
+
+    # Rows are numbered by a mark.
+    MOST_ROWS = 85
+
+    def initialize(id: Int, image: TerminalProgram::Image, columns: Int, rows: Int)
+      raise ArgumentError.new("id is 1 to 16777215") if id < 1 || id > 16777215
+      raise ArgumentError.new("columns is 1 or more, and rows 1 to #{MOST_ROWS}") if columns < 1 || rows < 1 || rows > MOST_ROWS
+      @id = id
+      @image = image
+      @columns = columns
+      @rows = rows
+    end
+
+    ## Gives the program the image, so the cells show it. The first one also asks the
+    ## terminal how it shows images.
+    def load() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:load_picture, [self])
+
+    ## Takes the image back, freeing it here and in the terminal; its cells go blank.
+    def unload() -> TerminalProgram::Cmd = TerminalProgram::Cmd.new(:unload_picture, [@id])
+
+    ## The cells, for a view.
+    def view() -> String = self.lines().join("\n")
+
+    ## The cells as `rows` lines.
+    def lines() -> Array[String] = TerminalProgram::Picture.cells(@id, @columns, @rows)
+
+    ## The lines of a picture by its id and size, for a view that doesn't keep the picture.
+    def self.cells(id: Int, columns: Int, rows: Int) -> Array[String]
+      # The color says which image it is. Columns past the marks count on from the last.
+      color = "\e[38;2;#{id >> 16};#{(id >> 8) & 255};#{id & 255}m"
+      (0...rows).map() do |row|
+        line = StringBuilder.new()
+        line.append(color)
+        (0...columns).each() do |column|
+          line.append(PLACEHOLDER)
+          line.append(MARKS[row] + MARKS[column]) if column < MARKS.length()
+        end
+        line.append("\e[39m")
+        line.to_s()
+      end
+    end
+
+    ## `text` with blanks for the cells of pictures, to draw something else over them.
+    def self.blank(text: String) -> String
+      return text unless text.include?(PLACEHOLDER)
+      TerminalPaint.tokens(text).map() do |token|
+        next "" if MARK_NUMBERS.key?(token[0])
+        token[0] == PLACEHOLDER ? " " : token[0]
+      end.join("")
+    end
+  end
+
+  # Turns the cells of pictures into what the terminal shows them with. In Kitty the cells
+  # are what it wants. Elsewhere they become blanks with a strip of the image drawn over each
+  # line, or half blocks, so a line that's drawn is drawn whole and the rest can be left.
+  class Gallery
+    COLOR = Regexp.new("^\\x1b\\[38;2;([0-9]+);([0-9]+);([0-9]+)m$")
+
+    def initialize()
+      @pictures = {}
+      # nil while the terminal hasn't said.
+      @protocol = nil
+      @tmux = false
+      @cell = [10, 20]
+    end
+
+    def protocol() = @protocol
+
+    def use(protocol: Symbol, tmux: Bool, cell: Array)
+      @protocol = protocol
+      @tmux = tmux
+      @cell = cell
+      self.forget()
+    end
+
+    # Everything has to be sent and drawn again: the terminal lost it, or draws it another way.
+    def forget()
+      @pictures.each() do |id, entry|
+        entry["sent"] = false
+        entry["placed"] = false
+        entry["strips"] = {}
+        entry["scaled"] = nil
+      end
+    end
+
+    def load(picture: TerminalProgram::Picture)
+      before = @pictures[picture.id()]
+      same = before != nil && before["picture"].image().equal?(picture.image())
+      @pictures[picture.id()] = {"picture" => picture, "sent" => same && before["sent"], "placed" => false, "strips" => {}, "scaled" => nil}
+    end
+
+    # What to write to drop picture `id`.
+    def unload(id: Int) -> String
+      entry = @pictures.delete(id)
+      return "" if entry == nil || !entry["sent"]
+      self.wrapped(TerminalProgram::Image.kitty_delete(id))
+    end
+
+    # What to write before the lines of a draw.
+    def pending() -> String
+      return "" unless @protocol == :kitty
+      out = StringBuilder.new()
+      @pictures.each() do |id, entry|
+        next if entry["placed"]
+        picture = entry["picture"]
+        out.append(self.wrapped(picture.image().kitty_transmit(id))) unless entry["sent"]
+        out.append(self.wrapped("\e_Ga=p,U=1,i=#{id},p=1,c=#{picture.columns()},r=#{picture.rows()},q=2\e\\"))
+        entry["sent"] = true
+        entry["placed"] = true
+      end
+      out.to_s()
+    end
+
+    # tmux hands these on to the terminal around it only in an envelope, one at a time.
+    def wrapped(sequences: String) -> String
+      return sequences unless @tmux
+      sequences.split("\e\\").reject() do |each| each == "" end.map() do |each|
+        "\ePtmux;" + (each + "\e\\").gsub("\e", "\e\e") + "\e\\"
+      end.join("")
+    end
+
+    # A line of a view as it's drawn: the text, and what goes over it.
+    def dress(line: String) -> Array[String]
+      return [line, ""] if @protocol == :kitty || !line.include?(PLACEHOLDER)
+      tokens = TerminalPaint.tokens(line)
+      text = StringBuilder.new()
+      runs = []
+      id = 0
+      last = nil
+      column = 0
+      index = 0
+      while index < tokens.length()
+        piece, escape = tokens[index]
+        index += 1
+        if escape
+          color = COLOR.match(piece)
+          if color != nil
+            id = (color[1].to_i() << 16) | (color[2].to_i() << 8) | color[3].to_i()
+          elsif piece.end_with?("m")
+            id = 0
+          end
+          last = nil
+          text.append(piece)
+          next
+        end
+        if piece != PLACEHOLDER
+          last = nil
+          text.append(piece)
+          column += piece.display_width()
+          next
+        end
+        # Its row and column, or the next column after the cell before.
+        place = last == nil ? nil : [last[0], last[1] + 1]
+        marks = []
+        while marks.length() < 2 && index < tokens.length() && MARK_NUMBERS.key?(tokens[index][0])
+          marks.push(MARK_NUMBERS[tokens[index][0]])
+          index += 1
+        end
+        place = marks if marks.length() == 2
+        last = place
+        entry = @pictures[id]
+        shown = entry != nil && place != nil && place[0] < entry["picture"].rows() && place[1] < entry["picture"].columns()
+        if shown && @protocol == :half_blocks
+          text.append(self.block_cells(entry)[place[0]][place[1]])
+        else
+          text.append(" ")
+          if shown && @protocol != nil
+            run = runs.empty?() ? nil : runs[-1]
+            if run != nil && run["id"] == id && run["row"] == place[0] && run["from"] + run["count"] == place[1] && run["x"] + run["count"] == column
+              run["count"] = run["count"] + 1
+            else
+              runs.push({"id" => id, "row" => place[0], "from" => place[1], "count" => 1, "x" => column})
+            end
+          end
+        end
+        column += 1
+      end
+      over = runs.map() do |run|
+        right = run["x"] > 0 ? "\e[#{run["x"]}C" : ""
+        "\e7\r" + right + self.strip(@pictures[run["id"]], run["row"], run["from"], run["count"]) + "\e8"
+      end
+      [text.to_s(), over.join("")]
+    end
+
+    def block_cells(entry: Hash) -> Array
+      picture = entry["picture"]
+      entry["scaled"] = picture.image().half_block_cells(picture.columns(), picture.rows()) if entry["scaled"] == nil
+      entry["scaled"]
+    end
+
+    # One row of cells of a picture, or some of it, as an image of its own.
+    def strip(entry: Hash, row: Int, from: Int, count: Int) -> String
+      key = "#{row} #{from} #{count}"
+      made = entry["strips"][key]
+      return made if made != nil
+      picture = entry["picture"]
+      width, height = @cell
+      if entry["scaled"] == nil
+        entry["scaled"] = picture.image().resize(picture.columns() * width, picture.rows() * height)
+      end
+      part = entry["scaled"].crop(from * width, row * height, count * width, height)
+      made = @protocol == :iterm ? part.iterm(count, 1) : part.sixel(count, 1, width, height)
+      entry["strips"][key] = made
+      made
+    end
+
+    # How the terminal that calls itself `name` and has the device `attributes` shows
+    # images, and whether that's through tmux: [protocol, tmux?].
+    def self.choose(name, attributes: Array) -> Array
+      sixel = attributes.include?(4) ? :sixel : :half_blocks
+      return [ENV["TMUX"] == nil && sixel == :half_blocks ? TerminalProgram::Image.protocol() : sixel, false] if name == nil
+      known = name.downcase()
+      return [:kitty, false] if known.start_with?("kitty") || known.start_with?("ghostty")
+      return [:iterm, false] if known.start_with?("iterm2") || known.start_with?("wezterm")
+      if known.start_with?("tmux")
+        return [:kitty, true] if TerminalProgram::Gallery.kitty_around_tmux?()
+        # tmux says it has Sixel whatever it runs in, and draws a box of text where it can't.
+        return [TerminalProgram::Gallery.ask_tmux(["display-message", "-p", "\#{client_termfeatures}"]).include?("sixel") ? :sixel : :half_blocks, false]
+      end
+      [sixel, false]
+    end
+
+    # Whether tmux runs in Kitty or Ghostty and is set to pass their sequences on
+    # (`set -g allow-passthrough on`).
+    def self.kitty_around_tmux?() -> Bool
+      return false if ENV["TMUX"] == nil || ENV["KITTY_WINDOW_ID"] == nil && ENV["GHOSTTY_RESOURCES_DIR"] == nil
+      ["on", "all"].include?(TerminalProgram::Gallery.ask_tmux(["show-options", "-pAv", "allow-passthrough"]))
+    end
+
+    # What a tmux command prints, or "" when there's no tmux to ask, as from the far side of SSH.
+    def self.ask_tmux(arguments: Array) -> String
+      return "" if ENV["TMUX"] == nil
+      begin
+        Process.run(["tmux"] + arguments).stdout().strip()
+      rescue problem: StandardError
+        ""
+      end
+    end
+  end
+end

@@ -74,6 +74,8 @@ module TerminalProgram
       # Images shown over the view, by id, and the cell size Sixel images scale to.
       @images = {}
       @cell = [10, 20]
+      # Pictures in the text of the view.
+      @gallery = TerminalProgram::Gallery.new()
     end
 
     ## How many lines the last draw left on screen.
@@ -86,6 +88,7 @@ module TerminalProgram
       lines = TerminalPaint.lines(view).map() do |line| TerminalPaint.truncate(line, width) end
       lines = lines.drop(lines.length() - height) if lines.length() > height
       out = StringBuilder.new()
+      out.append(@gallery.pending())
       if @alt
         out.append("\e[H")
       else
@@ -95,7 +98,7 @@ module TerminalProgram
         if !above.empty?()
           out.append("\e[J")
           above.each() do |text|
-            TerminalPaint.lines(text).each() do |line| out.append(line + "\r\n") end
+            TerminalPaint.lines(text).each() do |line| out.append(@gallery.dress(line).join("") + "\r\n") end
           end
           @last = []
           @rendered = 0
@@ -105,7 +108,8 @@ module TerminalProgram
       lines.each_with_index() do |line, index|
         out.append("\r\n") if index > 0
         next if index < @rendered && index < @last.length() && @last[index] == line
-        out.append(line + "\e[K")
+        text, over = @gallery.dress(line)
+        out.append(text + "\e[K" + over)
         rewritten.push(index)
       end
       if lines.length() < @rendered && lines.length() < height
@@ -124,6 +128,32 @@ module TerminalProgram
     ## The size of a cell in pixels, `[width, height]`, for Sixel images shown after this.
     def cell_size(width: Int, height: Int)
       @cell = [width, height]
+    end
+
+    ## How to show the pictures in views: `protocol` as in `show_image`, `cell` a cell's
+    ## `[width, height]` in pixels, and `tmux` when tmux has to pass Kitty's sequences on.
+    ## Until it's called their cells are blank.
+    def picture_protocol(protocol: Symbol, cell: Array, tmux: Bool = false)
+      @cell = cell
+      @gallery.use(protocol, tmux, cell)
+      self.redraw_pictures()
+    end
+
+    ## Shows `picture` wherever a view has its cells.
+    def load_picture(picture: TerminalProgram::Picture)
+      @gallery.load(picture)
+      self.redraw_pictures()
+    end
+
+    ## Drops picture `id`; its cells are blank from the next draw.
+    def unload_picture(id: Int)
+      self.write(@gallery.unload(id))
+      self.redraw_pictures()
+    end
+
+    # The lines with pictures are drawn again with the next draw.
+    def redraw_pictures()
+      @last = @last.map() do |line| line != nil && line.include?(TerminalProgram::PLACEHOLDER) ? nil : line end
     end
 
     ## Shows `image` over the view at column `x` and row `y`, `columns` by `rows` cells, as
@@ -235,6 +265,7 @@ module TerminalProgram
     ## Clears the screen; the next draw starts at the top.
     def clear()
       self.write("\e[2J\e[H")
+      @gallery.forget()
       self.redraw_images()
       @last = []
       @rendered = 0
@@ -258,6 +289,8 @@ module TerminalProgram
         @cursor_row = @saved[2]
       end
       @alt = on
+      # Each screen has images of its own.
+      @gallery.forget()
       self.redraw_images()
     end
 

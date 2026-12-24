@@ -21,7 +21,11 @@ module TerminalProgram
   ##   a String is read as if typed, then nothing more (for tests and demos).
   ## - `"output"`: where to draw, any object with `write` and `flush` (STDOUT).
   ## - `"size"`: `[width, height]` when the output isn't a terminal (`[80, 24]`).
+  ## - `"images"`: `:kitty`, `:iterm`, `:sixel` or `:half_blocks` for how to show each
+  ##   `Picture`, instead of asking the terminal.
   class Program
+    # How long the terminal has to say how it shows images.
+    IMAGE_WAIT = 1.0
     # The most calls of `perform` that run at once.
     WORKERS = 32
 
@@ -130,6 +134,9 @@ module TerminalProgram
       @focus = @options["focus"] == true
       @cursor = false
       @started = false
+      # The ImagesMsg once it's known, and while it isn't, what the terminal has said.
+      @images = nil
+      @asking = nil
       if @options["signals"] != false
         TerminalProgram.install_signals()
         SIGNALS["running"] = true
@@ -270,6 +277,7 @@ module TerminalProgram
       if @keys.pending?() && @keys_since != nil && Time.monotonic() - @keys_since > 0.05
         self.keys(@keys.flush())
       end
+      self.know_images() if @asking != nil && Time.monotonic() > @asking["until"]
       now = Time.monotonic()
       due = @timers.select() do |timer| timer[0] <= now end
       @timers = @timers.reject() do |timer| timer[0] <= now end
@@ -328,10 +336,55 @@ module TerminalProgram
       @replies.feed(bytes).each() do |item|
         if item.is_a?(String)
           self.keys(@keys.feed(item))
-        else
+        elsif !self.heard?(item)
           @queue.push(item)
         end
       end
+    end
+
+    # Asks the terminal its name, a cell's size and its attributes, in that order: every
+    # terminal answers the last, so the others came by then if they're coming.
+    def ask_images()
+      if @images != nil
+        @queue.push(@images)
+      elsif @asking == nil
+        @asking = {"until" => Time.monotonic() + IMAGE_WAIT, "name" => nil, "cell" => nil, "attributes" => []}
+        if @tty && @options["images"] == nil
+          self.write("\e[>0q\e[16t\e[c")
+        else
+          self.know_images()
+        end
+      end
+    end
+
+    # Takes the answers to `ask_images`, which the model didn't ask for.
+    def heard?(answer) -> Bool
+      return false if @asking == nil
+      if answer.is_a?(TerminalProgram::TerminalVersionMsg) && @asking["name"] == nil
+        @asking["name"] = answer.name()
+      elsif answer.is_a?(TerminalProgram::CellSizeMsg) && @asking["cell"] == nil
+        @asking["cell"] = [answer.width(), answer.height()]
+      elsif answer.is_a?(TerminalProgram::DeviceAttributesMsg)
+        @asking["attributes"] = answer.attributes()
+        self.know_images()
+      else
+        return false
+      end
+      true
+    end
+
+    def know_images()
+      protocol, tmux = TerminalProgram::Gallery.choose(@asking["name"], @asking["attributes"])
+      if @options["images"] != nil
+        protocol = @options["images"]
+        tmux = false
+      end
+      cell = @asking["cell"]
+      cell = [10, 20] if cell == nil || cell[0] < 1 || cell[1] < 1
+      @asking = nil
+      @images = TerminalProgram::ImagesMsg.new(protocol, cell[0], cell[1])
+      @renderer.picture_protocol(protocol, cell, tmux) if @renderer != nil
+      @queue.push(@images)
     end
 
     def keys(names: Array)
@@ -451,6 +504,14 @@ module TerminalProgram
         self.write("\e[>#{@keyboard}u") if @keyboard > 0
       when :image
         @renderer.show_image(args[5], args[0], args[1], args[2], args[3], args[4], args[6]) if @renderer != nil
+        @dirty = true
+      when :request_images then self.ask_images()
+      when :load_picture
+        self.ask_images() if @images == nil
+        @renderer.load_picture(args[0]) if @renderer != nil
+        @dirty = true
+      when :unload_picture
+        @renderer.unload_picture(args[0]) if @renderer != nil
         @dirty = true
       when :hide_image
         @renderer.hide_image(args[0]) if @renderer != nil
