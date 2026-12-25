@@ -393,6 +393,7 @@ rescue problem: ArgumentError
   problem.message().include?("too big")
 end)
 check("crop", [85, 85, 85, 255, 170, 170, 170, 255], gradient.crop(1, 0, 2, 1).pixels())
+check("pixels as bytes", [gradient.pixels(), 32], [TerminalProgram::Image.new(4, 2, gradient.bytes()).pixels(), gradient.bytes().bytesize()])
 check("rows for real cells", 2, TerminalProgram::Image.new(100, 40).rows_for(10, 10, 20))
 check("grow repeats", [255, 0, 0, 255], gradient.resize(8, 4).pixel(1, 3))
 check("rows for", 1, gradient.rows_for(4))

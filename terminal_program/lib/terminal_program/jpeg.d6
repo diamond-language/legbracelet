@@ -661,7 +661,9 @@ module TerminalProgram
       size = @size
       width = (@width * size + 7) / 8
       height = (@height * size + 7) / 8
-      pixels = Array.new(width * height * 4, 255)
+      packed = StringBuilder.new()
+      # One row, packed when it's done.
+      pixels = Array.new(width * 4, 255)
       parts = @parts
       many = parts.length()
       # 3 parts are YCbCr unless Adobe's marker says RGB; 4 are inverted CMYK, or YCCK.
@@ -671,8 +673,8 @@ module TerminalProgram
       steps = parts.map() do |part|
         (0...width).map() do |x| x * part.across() / @across end
       end
-      at = 0
       (0...height).each() do |y|
+        at = 0
         starts = (0...many).map() do |index| (y * parts[index].down() / @down) * strides[index] end
         if many == 1
           plane = planes[0]
@@ -687,6 +689,7 @@ module TerminalProgram
             at += 4
             x += 1
           end
+          packed.append(pixels.pack("C*"))
           next
         end
         plane0, plane1, plane2 = planes.take(3)
@@ -722,8 +725,9 @@ module TerminalProgram
           at += 4
           x += 1
         end
+        packed.append(pixels.pack("C*"))
       end
-      TerminalProgram::Image.new(width, height, pixels)
+      TerminalProgram::Image.new(width, height, packed.to_s())
     end
 
     # The way up the camera said, after shrinking what's no longer needed.
@@ -735,10 +739,10 @@ module TerminalProgram
       height = sideways ? image.width() : image.height()
       right = image.width() - 1
       bottom = image.height() - 1
-      from = image.pixels()
-      pixels = Array.new(width * height * 4, 0)
-      at = 0
+      from = image.bytes()
+      packed = StringBuilder.new()
       (0...height).each() do |y|
+        line = Array.new(width * 4, 0)
         (0...width).each() do |x|
           source = case @turn
                    when 2 then [right - x, y]
@@ -750,14 +754,15 @@ module TerminalProgram
                    else [right - y, x]
                    end
           start = (source[1] * image.width() + source[0]) * 4
-          pixels[at] = from[start]
-          pixels[at + 1] = from[start + 1]
-          pixels[at + 2] = from[start + 2]
-          pixels[at + 3] = from[start + 3]
-          at += 4
+          at = x * 4
+          line[at] = from.getbyte(start)
+          line[at + 1] = from.getbyte(start + 1)
+          line[at + 2] = from.getbyte(start + 2)
+          line[at + 3] = from.getbyte(start + 3)
         end
+        packed.append(line.pack("C*"))
       end
-      TerminalProgram::Image.new(width, height, pixels)
+      TerminalProgram::Image.new(width, height, packed.to_s())
     end
   end
 end

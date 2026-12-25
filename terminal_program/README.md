@@ -190,8 +190,10 @@ ends.
 `TerminalProgram::Image` holds RGBA pixels. `Image.from_file(path)` and `Image.decode(bytes)`
 read PNGs (every color type and bit depth, interlaced or not), JPEGs (baseline and progressive,
 turned the way the camera was held) and the first frame of GIFs; `Image.new(width, height,
-pixels)` takes the numbers directly. Both readers take the most pixels wanted across and down,
-which makes big photos several times faster: read them in a `perform`, at the size they'll show.
+pixels)` takes the numbers directly, in an Array or packed in a String. `bytes()` gives them back
+packed, 4 bytes a pixel; `pixels()` makes an Array, 16 times as big. Both readers take the most
+pixels wanted across and down, which makes big photos several times faster: read them in a
+`perform`, at the size they'll show.
 
 A `Picture` is an image in the text of a view. `picture.view()` is a block of cells to join,
 pad, scroll and cut like other text, and `picture.load()` is the command that gives the program
