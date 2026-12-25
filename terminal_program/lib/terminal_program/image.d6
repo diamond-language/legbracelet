@@ -74,22 +74,31 @@ module TerminalProgram
   class Image
     attr width: Int
     attr height: Int
-    attr pixels: Array
 
     SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10].pack("C*")
     # Adam7's passes: first column, first row, column step, row step.
     ADAM7 = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
 
     ## An image `width` by `height` pixels: `pixels` holds 4 numbers (red, green, blue,
-    ## alpha, 0 to 255) per pixel, row by row from the top left. nil makes it transparent.
+    ## alpha, 0 to 255) per pixel, row by row from the top left, or is the same as a String of
+    ## bytes. nil makes it transparent.
     def initialize(width: Int, height: Int, pixels = nil)
       raise ArgumentError.new("an image needs a positive width and height") if width < 1 || height < 1
-      pixels = Array.new(width * height * 4, 0) if pixels == nil
-      raise ArgumentError.new("pixels needs #{width * height * 4} numbers, not #{pixels.length()}") if pixels.length() != width * height * 4
+      size = width * height * 4
+      pixels = "\0" * size if pixels == nil
+      given = pixels.is_a?(String) ? pixels.bytesize() : pixels.length()
+      raise ArgumentError.new("pixels needs #{size} numbers, not #{given}") if given != size
       @width = width
       @height = height
-      @pixels = pixels
+      # Packed: an Array takes 16 times the memory.
+      @bytes = pixels.is_a?(String) ? pixels : pixels.pack("C*")
     end
+
+    ## The pixels as a String of bytes: red, green, blue and alpha for each, row by row.
+    def bytes() -> String = @bytes
+
+    ## The pixels as a new Array of numbers, 4 for each. `bytes` has the same in far less memory.
+    def pixels() -> Array = @bytes.unpack("C*")
 
     ## The image in the PNG, JPEG or GIF file at `path` (see `decode`).
     def self.from_file(path: String, max_width = nil, max_height = nil) -> TerminalProgram::Image
@@ -204,7 +213,9 @@ module TerminalProgram
       raw = Zlib.inflate(compressed.to_s(), limit)
       kept_width = (width + every - 1) / every
       kept_height = (height + every - 1) / every
-      pixels = Array.new(kept_width * kept_height * 4, 0)
+      # A whole picture is packed a row at a time; the passes of an interlaced one fill it in.
+      packed = StringBuilder.new()
+      pixels = Array.new(kept_width * (whole ? 1 : kept_height) * 4, 0)
       simple = depth == 8 && (color == 6 || color == 2 && transparency == nil)
       offset = 0
       passes.each() do |pass|
@@ -221,11 +232,12 @@ module TerminalProgram
           TerminalProgram::Image.unfilter(line, previous, step, filter)
           previous = line
           next if row % every != 0
-          y = (pass[1] + row * pass[3]) / every
           if whole && simple
-            TerminalProgram::Image.copy_row(line, pixels, y * kept_width * 4, channels, every * channels)
+            TerminalProgram::Image.copy_row(line, pixels, 0, channels, every * channels)
+            packed.append(pixels.pack("C*"))
             next
           end
+          y = whole ? 0 : pass[1] + row * pass[3]
           column = 0
           while column < across
             x = (pass[0] + column * pass[2]) / every
@@ -237,9 +249,10 @@ module TerminalProgram
             pixels[at + 3] = rgba[3]
             column += every
           end
+          packed.append(pixels.pack("C*")) if whole
         end
       end
-      TerminalProgram::Image.new(kept_width, kept_height, pixels).fit(max_width, max_height)
+      TerminalProgram::Image.new(kept_width, kept_height, whole ? packed.to_s() : pixels).fit(max_width, max_height)
     end
 
     # Every `step` bytes of an 8-bit RGB or RGBA row, as RGBA from `at`.
@@ -360,20 +373,21 @@ module TerminalProgram
     ## The pixel at column `x` and row `y` as `[red, green, blue, alpha]`.
     def pixel(x: Int, y: Int) -> Array
       at = (y * @width + x) * 4
-      [@pixels[at], @pixels[at + 1], @pixels[at + 2], @pixels[at + 3]]
+      [@bytes.getbyte(at), @bytes.getbyte(at + 1), @bytes.getbyte(at + 2), @bytes.getbyte(at + 3)]
     end
 
     ## The image as PNG bytes, 8-bit RGBA.
     def to_png() -> String
-      rows = []
+      rows = StringBuilder.new()
       stride = @width * 4
       (0...@height).each() do |y|
-        rows.push(0)
-        @pixels.slice(y * stride, stride).each() do |value| rows.push(value) end
+        # Each row starts with its filter: none.
+        rows.append("\0")
+        rows.append(@bytes.byteslice(y * stride, stride))
       end
       header = [@width].pack("N") + [@height].pack("N") + [8, 6, 0, 0, 0].pack("C*")
       SIGNATURE + TerminalProgram::Image.chunk("IHDR", header) +
-        TerminalProgram::Image.chunk("IDAT", Zlib.deflate(rows.pack("C*"))) + TerminalProgram::Image.chunk("IEND", "")
+        TerminalProgram::Image.chunk("IDAT", Zlib.deflate(rows.to_s())) + TerminalProgram::Image.chunk("IEND", "")
     end
 
     def self.chunk(type: String, body: String) -> String
@@ -391,8 +405,11 @@ module TerminalProgram
     ## The CRC-32 of `data`, as PNG and zlib's gzip use it.
     def self.crc32(data: String) -> Int
       crc = 4294967295
-      data.unpack("C*").each() do |byte|
-        crc = CRC_TABLE[(crc ^ byte) & 255] ^ (crc >> 8)
+      at = 0
+      size = data.bytesize()
+      while at < size
+        crc = CRC_TABLE[(crc ^ data.getbyte(at)) & 255] ^ (crc >> 8)
+        at += 1
       end
       crc ^ 4294967295
     end
@@ -401,37 +418,44 @@ module TerminalProgram
     ## covers when shrinking, and repeats the nearest when growing.
     def resize(width: Int, height: Int) -> TerminalProgram::Image
       return self if width == @width && height == @height
-      out = Array.new(width * height * 4, 0)
+      bytes = @bytes
+      out = StringBuilder.new()
       (0...height).each() do |y|
+        line = Array.new(width * 4, 0)
         top = y * @height / height
         bottom = [((y + 1) * @height + height - 1) / height, top + 1].max()
         (0...width).each() do |x|
           left = x * @width / width
           right = [((x + 1) * @width + width - 1) / width, left + 1].max()
-          sums = [0, 0, 0, 0]
-          count = 0
-          (top...bottom).each() do |source_y|
-            (left...right).each() do |source_x|
-              at = (source_y * @width + source_x) * 4
-              alpha = @pixels[at + 3]
+          red = 0
+          green = 0
+          blue = 0
+          opaque = 0
+          source_y = top
+          while source_y < bottom
+            at = (source_y * @width + left) * 4
+            finish = at + (right - left) * 4
+            while at < finish
+              alpha = bytes.getbyte(at + 3)
               # Colors weigh by alpha, so transparent pixels don't darken the edges.
-              sums[0] += @pixels[at] * alpha
-              sums[1] += @pixels[at + 1] * alpha
-              sums[2] += @pixels[at + 2] * alpha
-              sums[3] += alpha
-              count += 1
+              red += bytes.getbyte(at) * alpha
+              green += bytes.getbyte(at + 1) * alpha
+              blue += bytes.getbyte(at + 2) * alpha
+              opaque += alpha
+              at += 4
             end
+            source_y += 1
           end
-          at = (y * width + x) * 4
-          if sums[3] > 0
-            out[at] = sums[0] / sums[3]
-            out[at + 1] = sums[1] / sums[3]
-            out[at + 2] = sums[2] / sums[3]
+          if opaque > 0
+            line[x * 4] = red / opaque
+            line[x * 4 + 1] = green / opaque
+            line[x * 4 + 2] = blue / opaque
           end
-          out[at + 3] = sums[3] / count
+          line[x * 4 + 3] = opaque / ((bottom - top) * (right - left))
         end
+        out.append(line.pack("C*"))
       end
-      TerminalProgram::Image.new(width, height, out)
+      TerminalProgram::Image.new(width, height, out.to_s())
     end
 
     ## How many rows `columns` cells wide keeps the image's shape, for cells `cell_width` by
@@ -443,8 +467,8 @@ module TerminalProgram
     ## The part of the image `width` by `height` pixels from column `x` and row `y`.
     def crop(x: Int, y: Int, width: Int, height: Int) -> TerminalProgram::Image
       raise ArgumentError.new("the part is outside the image") if x < 0 || y < 0 || x + width > @width || y + height > @height
-      out = (y...y + height).map() do |row| @pixels.slice((row * @width + x) * 4, width * 4) end.flatten()
-      TerminalProgram::Image.new(width, height, out)
+      rows = (y...y + height).map() do |row| @bytes.byteslice((row * @width + x) * 4, width * 4) end
+      TerminalProgram::Image.new(width, height, rows.join(""))
     end
 
     ## The image as `rows` lines of `columns` half-block characters, two pixels to a cell,
@@ -477,7 +501,7 @@ module TerminalProgram
     ## The Kitty graphics sequence that sends the image as image `id` (1 to 4294967295)
     ## without showing it. `kitty_place` shows it.
     def kitty_transmit(id: Int) -> String
-      data = Base64.encode(Zlib.deflate(@pixels.pack("C*")))
+      data = Base64.encode(Zlib.deflate(@bytes))
       out = StringBuilder.new()
       index = 0
       first = true
@@ -514,7 +538,7 @@ module TerminalProgram
     def sixel(columns: Int, rows: Int, cell_width: Int = 10, cell_height: Int = 20) -> String
       width = columns * cell_width
       height = rows * cell_height
-      scaled = self.resize(width, height)
+      bytes = self.resize(width, height).bytes()
       out = StringBuilder.new()
       out.append("\eP0;1;0q\"1;1;#{width};#{height}")
       used = {}
@@ -527,8 +551,9 @@ module TerminalProgram
           next if y >= height
           (0...width).each() do |x|
             at = (y * width + x) * 4
-            next if scaled.pixels()[at + 3] < 128
-            color = TerminalProgram::Image.cube(scaled.pixels()[at], scaled.pixels()[at + 1], scaled.pixels()[at + 2], BAYER[(y & 3) * 4 + (x & 3)])
+            next if bytes.getbyte(at + 3) < 128
+            round = BAYER[(y & 3) * 4 + (x & 3)]
+            color = TerminalProgram::Image.cube(bytes.getbyte(at), bytes.getbyte(at + 1), bytes.getbyte(at + 2), round)
             rows_by_color[color] = Array.new(width, 0) unless rows_by_color.key?(color)
             rows_by_color[color][x] = rows_by_color[color][x] | (1 << offset)
           end

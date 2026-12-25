@@ -22,15 +22,17 @@
     },
     {
       "archive": "terminal_program.tar",
-      "code_sha256": "6249d20cf8ed74c013a7cc76c18295be33167b86cd43ad2366712d246c231eb1",
+      "code_sha256": "b59b7bf29483c2a49bda5454660859ab04d9ef11254549618782141bd8ff8651",
       "dependencies": {
         "terminal": "^0.3.0",
         "terminal_paint": "^0.2.0"
       },
       "name": "terminal_program",
-      "sha256": "68e23743ea1d95c009be60635c0c395aa090f33f92970b1cb88358a3c614c365",
-      "size": 158208,
-      "version": "0.3.5"
+      "published_sha256": "7218c979481e9e2d994c910646464044010825b664428c4d7c0468b0116ba43b",
+      "published_size": 159744,
+      "sha256": "f01f97a18ecae6438715b3e1d832f613c84ef3d694f0ba8d03be521ff3ea5e11",
+      "size": 159744,
+      "version": "0.3.6"
     },
     {
       "archive": "terminal_motion.tar",
