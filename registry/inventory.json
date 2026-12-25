@@ -28,8 +28,6 @@
         "terminal_paint": "^0.2.0"
       },
       "name": "terminal_program",
-      "published_sha256": "7218c979481e9e2d994c910646464044010825b664428c4d7c0468b0116ba43b",
-      "published_size": 159744,
       "sha256": "f01f97a18ecae6438715b3e1d832f613c84ef3d694f0ba8d03be521ff3ea5e11",
       "size": 159744,
       "version": "0.3.6"
